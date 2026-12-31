@@ -429,14 +429,9 @@ impl<const N: usize, const MAX_BUF: usize> CoupledGfdn<N, MAX_BUF> {
         if needed > MAX_BUF || needed > MAX_ENGINE_DELAY_BUF {
             return Err(RoomError::BufferTooSmall);
         }
-        #[cfg(feature = "alloc")]
-        {
-            self.delay_mem.clear();
-            self.delay_mem
-                .try_reserve(needed)
-                .map_err(|_| RoomError::BufferTooSmall)?;
-            self.delay_mem.resize(needed, 0.0);
-        }
+        // Compute the replacement layout before touching live delay storage.
+        let mut next_offsets = [0usize; N];
+        let mut next_lengths = [0usize; N];
         let mut cursor = 0usize;
         for i in 0..N {
             let d = delays[i];
@@ -454,11 +449,27 @@ impl<const N: usize, const MAX_BUF: usize> CoupledGfdn<N, MAX_BUF> {
             if next > needed || next > MAX_BUF {
                 return Err(RoomError::BufferTooSmall);
             }
-            self.offsets[i] = cursor;
-            self.lengths[i] = line_len;
-            self.delays[i] = d;
+            next_offsets[i] = cursor;
+            next_lengths[i] = line_len;
             cursor = next;
         }
+        // Allocate the replacement buffer first. A failed reserve must leave
+        // the previously configured engine able to process audio.
+        #[cfg(feature = "alloc")]
+        let next_mem = {
+            let mut mem = Vec::new();
+            mem.try_reserve_exact(needed)
+                .map_err(|_| RoomError::BufferTooSmall)?;
+            mem.resize(needed, 0.0);
+            mem
+        };
+        #[cfg(feature = "alloc")]
+        {
+            self.delay_mem = next_mem;
+        }
+        self.offsets = next_offsets;
+        self.lengths = next_lengths;
+        self.delays = *delays;
         self.sample_rate = sample_rate_hz;
         self.matrix_kind = matrix;
         self.group_count = group_count;

@@ -244,6 +244,57 @@ pub fn parse_srd1_header(bytes: &[u8]) -> Result<Srd1Header, RoomError> {
     })
 }
 
+/// Effective GFDN line count: explicit delay lines, or the default 12-line set.
+fn preset_line_count(preset: &RoomPreset) -> usize {
+    preset
+        .gfdn
+        .as_ref()
+        .map(|g| g.delays_samples.len())
+        .unwrap_or(12)
+}
+
+/// Reject preset combinations that `apply_room_preset` cannot build.
+fn validate_preset_apply_deps(preset: &RoomPreset) -> Result<(), RoomError> {
+    let n = preset_line_count(preset);
+    if !(4..=MAX_DELAY_LINES).contains(&n) {
+        return Err(RoomError::InvalidDelayConfig);
+    }
+    if preset.matrix_kind == MatrixKind::Hadamard && !n.is_power_of_two() {
+        return Err(RoomError::InvalidDelayConfig);
+    }
+    if preset.matrix_kind == MatrixKind::CustomOrtho {
+        if preset.gfdn.is_none() {
+            return Err(RoomError::InvalidDelayConfig);
+        }
+        let mat = preset
+            .custom_matrix
+            .as_ref()
+            .ok_or(RoomError::NonOrthogonalMatrix)?;
+        if mat.len() != n * n {
+            return Err(RoomError::InvalidDelayConfig);
+        }
+        if check_matrix_orthogonality(n, mat)? > 1e-4 {
+            return Err(RoomError::NonOrthogonalMatrix);
+        }
+    }
+    if preset.hrtf_mode != HrtfMode::AnalyticalWoodworth {
+        let fir = preset
+            .hrtf_sh_fir
+            .as_ref()
+            .ok_or(RoomError::InvalidHrtfConfig)?;
+        let taps = preset.hrtf_taps;
+        let ch = preset.hoa_order.channels();
+        if fir.is_empty()
+            || !(16..=MAX_HRTF_TAPS).contains(&taps)
+            || fir.len() != ch * 2 * taps
+            || fir.iter().any(|v| !v.is_finite())
+        {
+            return Err(RoomError::InvalidHrtfConfig);
+        }
+    }
+    Ok(())
+}
+
 /// Encode a `RoomPreset` into the little-endian `SRD1` wire format.
 pub fn encode_srd1(preset: &RoomPreset) -> Result<Vec<u8>, RoomError> {
     let ch = preset.hoa_order.channels();
@@ -251,6 +302,7 @@ pub fn encode_srd1(preset: &RoomPreset) -> Result<Vec<u8>, RoomError> {
     if !(MIN_SAMPLE_RATE_HZ..=MAX_SAMPLE_RATE_HZ).contains(&sr_f) {
         return Err(RoomError::InvalidSampleRate);
     }
+    validate_preset_apply_deps(preset)?;
     if !preset.speed_of_sound_mps.is_finite()
         || !preset.head_radius_m.is_finite()
         || !preset.crossover_hz.is_finite()
@@ -729,6 +781,7 @@ pub fn decode_srd1(bytes: &[u8]) -> Result<RoomPreset, RoomError> {
             return Err(RoomError::UnstableFeedback);
         }
     }
+    validate_preset_apply_deps(&preset)?;
 
     Ok(preset)
 }
@@ -798,6 +851,7 @@ pub fn apply_room_preset<
     if CH < preset.hoa_order.channels() {
         return Err(RoomError::InvalidOrder);
     }
+    validate_preset_apply_deps(preset)?;
     if let Some(ref fir) = preset.hrtf_sh_fir {
         if preset.hrtf_taps > MAX_TAPS
             || fir.len() != preset.hoa_order.channels() * 2 * preset.hrtf_taps

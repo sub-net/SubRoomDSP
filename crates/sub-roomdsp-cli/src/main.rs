@@ -25,6 +25,11 @@ fn usage() -> ! {
     std::process::exit(2);
 }
 
+fn fail(err: impl core::fmt::Display) -> ! {
+    eprintln!("error: {err}");
+    std::process::exit(1);
+}
+
 fn magls_preset(order: HoaOrder, taps: usize, mode: HrtfMode) -> RoomPreset {
     let ch = order.channels();
     let fir = bake_masked_magls_fir(order, taps, 48_000.0, 1_500.0).expect("bake MagLS FIR");
@@ -308,6 +313,84 @@ fn run_extra_benches(json: bool) {
     }
 }
 
+fn render_ir(args: &[String]) -> Result<(), String> {
+    let mut seconds = 1.5f32;
+    let mut out = String::new();
+    let mut preset_path: Option<String> = None;
+    let mut i = 2;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--synthetic" => i += 1,
+            "--preset" => {
+                let path = args
+                    .get(i + 1)
+                    .ok_or_else(|| String::from("missing --preset path"))?;
+                preset_path = Some(path.clone());
+                i += 2;
+            }
+            "--seconds" => {
+                let raw = args
+                    .get(i + 1)
+                    .ok_or_else(|| String::from("missing --seconds value"))?;
+                seconds = raw
+                    .parse()
+                    .map_err(|_| String::from("invalid --seconds value"))?;
+                i += 2;
+            }
+            "--output" => {
+                let path = args
+                    .get(i + 1)
+                    .ok_or_else(|| String::from("missing --output path"))?;
+                out = path.clone();
+                i += 2;
+            }
+            _ => usage(),
+        }
+    }
+    if out.is_empty() {
+        usage();
+    }
+    let mut sr = 48_000.0f32;
+    let mut gfdn = RuntimeGfdn::new(12).map_err(|e| e.to_string())?;
+    gfdn.configure(sr, &DEFAULT_DELAYS_12_48K, MatrixKind::HouseholderCoupled)
+        .map_err(|e| e.to_string())?;
+    let mut dec = Box::new(
+        HoaDecoder::<16, MAX_HRTF_TAPS>::new(HoaOrder::Order2, sr).map_err(|e| e.to_string())?,
+    );
+    let scene = ReverbSceneParams {
+        sky_openness: 0.1,
+        mfp_m: 12.0,
+        rt60_s: 1.5,
+        abs_low: 0.1,
+        abs_mid: 0.2,
+        abs_high: 0.3,
+        coupling: 0.3,
+        ..ReverbSceneParams::default()
+    };
+    if let Some(pp) = preset_path {
+        let bytes = fs::read(pp).map_err(|e| e.to_string())?;
+        let preset = decode_srd1(&bytes).map_err(|e| e.to_string())?;
+        sr = preset.ref_sample_rate as f32;
+        apply_runtime_preset(&mut gfdn, &mut dec, &preset, sr).map_err(|e| e.to_string())?;
+    } else {
+        gfdn.set_params(&scene);
+    }
+    gfdn.snap_gains();
+    let frames = (sr * seconds.clamp(0.1, 10.0)) as usize;
+    let mut left = vec![0.0f32; frames];
+    let mut right = vec![0.0f32; frames];
+    for idx in 0..frames {
+        let mut hoa = [0.0f32; 16];
+        gfdn.process_into_hoa(if idx == 0 { 1.0 } else { 0.0 }, &mut hoa);
+        let (l, r) = dec.decode_binaural(&hoa);
+        left[idx] = l;
+        right[idx] = r;
+    }
+    write_stereo_wav_f32(&out, sr as u32, &left, &right).map_err(|e| e.to_string())?;
+    println!("rendered {frames} frames to {out}");
+    Ok(())
+}
+
 fn main() {
     let args: Vec<String> = env::args().collect();
     if args.len() < 2 {
@@ -337,8 +420,8 @@ fn main() {
             if args.len() != 3 {
                 usage();
             }
-            let bytes = fs::read(&args[2]).expect("read preset");
-            let preset = decode_srd1(&bytes).expect("verify SRD1");
+            let bytes = fs::read(&args[2]).unwrap_or_else(|e| fail(e));
+            let preset = decode_srd1(&bytes).unwrap_or_else(|e| fail(e));
             println!(
                 "ok: SRD1 order={} sr={} lines={} er_taps={} hrtf_taps={}",
                 preset.hoa_order.as_u8(),
@@ -455,68 +538,9 @@ fn main() {
             println!("wrote {out}");
         }
         "render-ir" => {
-            let mut seconds = 1.5f32;
-            let mut out = String::new();
-            let mut preset_path: Option<String> = None;
-            let mut i = 2;
-            while i < args.len() {
-                match args[i].as_str() {
-                    "--synthetic" => i += 1,
-                    "--preset" => {
-                        preset_path = Some(args[i + 1].clone());
-                        i += 2;
-                    }
-                    "--seconds" => {
-                        seconds = args[i + 1].parse().expect("seconds");
-                        i += 2;
-                    }
-                    "--output" => {
-                        out = args[i + 1].clone();
-                        i += 2;
-                    }
-                    _ => usage(),
-                }
+            if let Err(err) = render_ir(&args) {
+                fail(err);
             }
-            if out.is_empty() {
-                usage();
-            }
-            let mut sr = 48_000.0f32;
-            let mut gfdn = RuntimeGfdn::new(12).unwrap();
-            gfdn.configure(sr, &DEFAULT_DELAYS_12_48K, MatrixKind::HouseholderCoupled)
-                .unwrap();
-            let mut dec =
-                Box::new(HoaDecoder::<16, MAX_HRTF_TAPS>::new(HoaOrder::Order2, sr).unwrap());
-            let scene = ReverbSceneParams {
-                sky_openness: 0.1,
-                mfp_m: 12.0,
-                rt60_s: 1.5,
-                abs_low: 0.1,
-                abs_mid: 0.2,
-                abs_high: 0.3,
-                coupling: 0.3,
-                ..ReverbSceneParams::default()
-            };
-            if let Some(pp) = preset_path {
-                let bytes = fs::read(pp).expect("read preset");
-                let preset = decode_srd1(&bytes).expect("decode preset");
-                sr = preset.ref_sample_rate as f32;
-                apply_runtime_preset(&mut gfdn, &mut dec, &preset, sr).expect("apply preset");
-            } else {
-                gfdn.set_params(&scene);
-            }
-            gfdn.snap_gains();
-            let frames = (sr * seconds.clamp(0.1, 10.0)) as usize;
-            let mut left = vec![0.0f32; frames];
-            let mut right = vec![0.0f32; frames];
-            for idx in 0..frames {
-                let mut hoa = [0.0f32; 16];
-                gfdn.process_into_hoa(if idx == 0 { 1.0 } else { 0.0 }, &mut hoa);
-                let (l, r) = dec.decode_binaural(&hoa);
-                left[idx] = l;
-                right[idx] = r;
-            }
-            write_stereo_wav_f32(&out, sr as u32, &left, &right).expect("write wav");
-            println!("rendered {frames} frames to {out}");
         }
         "analyze" => {
             if args.len() != 3 {
