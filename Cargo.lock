@@ -725,7 +725,7 @@ dependencies = [
 
 [[package]]
 name = "sub-roomdsp-cli"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "sub-roomdsp-core",
  "sub-roomdsp-wgpu",
@@ -733,21 +733,21 @@ dependencies = [
 
 [[package]]
 name = "sub-roomdsp-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "libm",
 ]
 
 [[package]]
 name = "sub-roomdsp-ffi"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "sub-roomdsp-core",
 ]
 
 [[package]]
 name = "sub-roomdsp-wasm"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "sub-roomdsp-core",
  "wasm-bindgen",
@@ -755,7 +755,7 @@ dependencies = [
 
 [[package]]
 name = "sub-roomdsp-wgpu"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "bytemuck",
  "naga",
