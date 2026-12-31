@@ -14,11 +14,11 @@ use crate::gfdn::MatrixKind;
 use crate::gfdn::{rescale_coprime_delays, CoupledGfdn, EarlyReflectionTap, ReverbSceneParams};
 use crate::hoa::HoaOrder;
 use crate::{
-    min_gfdn_delay_samples, RoomError, DEFAULT_HEAD_RADIUS_M, DEFAULT_SPEED_OF_SOUND_MPS,
-    FLAG_HAS_ER, FLAG_HAS_GFDN, FLAG_HAS_HRTF_FIR, FLAG_HAS_SDN_GEOM, FLAG_HAS_VBAP,
-    MAX_DELAY_LINES, MAX_DELAY_SAMPLES, MAX_ER_TAPS_CAP, MAX_GROUPS, MAX_HOA_ORDER, MAX_HRTF_TAPS,
-    MAX_PAYLOAD_BYTES, MAX_SAMPLE_RATE_HZ, MAX_SDN_WALLS, MAX_SPEAKERS, MIN_SAMPLE_RATE_HZ,
-    REF_SAMPLE_RATE_HZ, SRD1_HEADER_LEN, SRD1_MAGIC, SRD1_VERSION,
+    gfdn_delay_storage_samples, min_gfdn_delay_samples, RoomError, DEFAULT_HEAD_RADIUS_M,
+    DEFAULT_SPEED_OF_SOUND_MPS, FLAG_HAS_ER, FLAG_HAS_GFDN, FLAG_HAS_HRTF_FIR, FLAG_HAS_SDN_GEOM,
+    FLAG_HAS_VBAP, MAX_DELAY_LINES, MAX_DELAY_SAMPLES, MAX_ER_TAPS_CAP, MAX_GROUPS, MAX_HOA_ORDER,
+    MAX_HRTF_TAPS, MAX_PAYLOAD_BYTES, MAX_SAMPLE_RATE_HZ, MAX_SDN_WALLS, MAX_SPEAKERS,
+    MIN_SAMPLE_RATE_HZ, REF_SAMPLE_RATE_HZ, SRD1_HEADER_LEN, SRD1_MAGIC, SRD1_VERSION,
 };
 
 const TAG_GFDN_LINES: u16 = 1;
@@ -305,6 +305,7 @@ pub fn encode_srd1(preset: &RoomPreset) -> Result<Vec<u8>, RoomError> {
             }
             gains[i] = fb;
         }
+        check_gfdn_delay_storage(&gfdn.delays_samples, sr_f)?;
         for &rt60 in &gfdn.group_rt60_s {
             if !rt60.is_finite() || rt60 <= 0.05 {
                 return Err(RoomError::UnstableFeedback);
@@ -526,6 +527,7 @@ pub fn decode_srd1(bytes: &[u8]) -> Result<RoomPreset, RoomError> {
                     delays_samples.push(d);
                     off += 4;
                 }
+                check_gfdn_delay_storage(&delays_samples, sr_f)?;
                 let group_ids = body[off..off + n].to_vec();
                 off += n;
                 let abs_bands = [
@@ -729,6 +731,18 @@ pub fn decode_srd1(bytes: &[u8]) -> Result<RoomPreset, RoomError> {
     }
 
     Ok(preset)
+}
+
+fn check_gfdn_delay_storage(delays_samples: &[u32], sample_rate_hz: f32) -> Result<(), RoomError> {
+    let mut delays = [0usize; MAX_DELAY_LINES];
+    if delays_samples.len() > MAX_DELAY_LINES {
+        return Err(RoomError::InvalidDelayConfig);
+    }
+    for (dst, &d) in delays.iter_mut().zip(delays_samples) {
+        *dst = d as usize;
+    }
+    gfdn_delay_storage_samples(&delays[..delays_samples.len()], sample_rate_hz)?;
+    Ok(())
 }
 
 fn delays_for_engine<const N: usize>(

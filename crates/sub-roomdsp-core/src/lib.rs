@@ -73,21 +73,73 @@ pub const MAX_HRTF_TAPS: usize = 1024;
 pub const MAX_PAYLOAD_BYTES: usize = 16_777_216;
 /// Maximum SDN wall nodes accepted in one `SRD1` payload.
 pub const MAX_SDN_WALLS: usize = 256;
-/// Flat GFDN delay storage that covers 12 default lines at `768 kHz` and
-/// 16 lines of `48_000` samples plus LFO padding.
-pub const MAX_ENGINE_DELAY_BUF: usize = 786_432;
 /// LFO chorus depth in seconds (`±0.29 ms`).
 pub const LFO_MODULATION_S: f32 = 0.000_29;
+/// Worst-case LFO pad at `768 kHz`: `ceil(0.00029 * 768000) + 2`.
+pub const MAX_LFO_MOD_PAD_SAMPLES: usize = 225;
+/// Legal GFDN delay storage for `MAX_DELAY_LINES` at `MAX_DELAY_SAMPLES`
+/// plus LFO padding on the four modulated lines.
+pub const MAX_ENGINE_DELAY_BUF: usize =
+    MAX_DELAY_LINES * (MAX_DELAY_SAMPLES - 1) + 4 * MAX_LFO_MOD_PAD_SAMPLES;
+
+/// Clamp a sample rate into the supported GFDN range.
+#[inline]
+fn clamped_gfdn_sample_rate(sample_rate_hz: f32) -> f32 {
+    if sample_rate_hz.is_finite() {
+        sample_rate_hz.clamp(MIN_SAMPLE_RATE_HZ, MAX_SAMPLE_RATE_HZ)
+    } else {
+        REF_SAMPLE_RATE_HZ
+    }
+}
+
+/// Samples reserved for LFO chorus on each modulated delay line.
+#[inline]
+pub fn gfdn_mod_pad_samples(sample_rate_hz: f32) -> usize {
+    let sr = clamped_gfdn_sample_rate(sample_rate_hz);
+    (libm::ceilf(LFO_MODULATION_S * sr) as usize).saturating_add(2)
+}
+
+/// True when delay line `i` always reserves LFO headroom.
+#[inline]
+pub const fn gfdn_line_is_modulated(i: usize) -> bool {
+    matches!(i, 1 | 4 | 7 | 10)
+}
+
+/// Checked aggregate delay storage for `delays` at `sample_rate_hz`.
+///
+/// Each line stores its delay. Modulated lines also store the LFO pad. The
+/// result never exceeds [`MAX_ENGINE_DELAY_BUF`].
+pub fn gfdn_delay_storage_samples(
+    delays: &[usize],
+    sample_rate_hz: f32,
+) -> Result<usize, RoomError> {
+    if delays.is_empty() || delays.len() > MAX_DELAY_LINES {
+        return Err(RoomError::InvalidDelayConfig);
+    }
+    let mod_pad = gfdn_mod_pad_samples(sample_rate_hz);
+    let mut total = 0usize;
+    for (i, &d) in delays.iter().enumerate() {
+        if d >= MAX_DELAY_SAMPLES {
+            return Err(RoomError::InvalidDelayConfig);
+        }
+        let extra = if gfdn_line_is_modulated(i) {
+            mod_pad
+        } else {
+            0
+        };
+        let line = d.checked_add(extra).ok_or(RoomError::BufferTooSmall)?;
+        total = total.checked_add(line).ok_or(RoomError::BufferTooSmall)?;
+    }
+    if total > MAX_ENGINE_DELAY_BUF {
+        return Err(RoomError::BufferTooSmall);
+    }
+    Ok(total)
+}
 
 /// Minimum delay-line length that keeps LFO taps strictly positive.
 #[inline]
 pub fn min_gfdn_delay_samples(sample_rate_hz: f32) -> usize {
-    let sr = if sample_rate_hz.is_finite() {
-        sample_rate_hz.clamp(MIN_SAMPLE_RATE_HZ, MAX_SAMPLE_RATE_HZ)
-    } else {
-        REF_SAMPLE_RATE_HZ
-    };
-    let mod_pad = (libm::ceilf(LFO_MODULATION_S * sr) as usize).saturating_add(2);
+    let mod_pad = gfdn_mod_pad_samples(sample_rate_hz);
     mod_pad.saturating_add(2).max(4)
 }
 

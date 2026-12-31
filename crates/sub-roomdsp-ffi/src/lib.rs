@@ -117,6 +117,10 @@ fn f32_slice_len_ok(len: usize) -> bool {
     len <= (isize::MAX as usize) / core::mem::size_of::<f32>()
 }
 
+fn u8_slice_len_ok(len: usize) -> bool {
+    len <= isize::MAX as usize
+}
+
 #[no_mangle]
 pub extern "C" fn sub_roomdsp_create(sample_rate_hz: f32, hoa_order: u8) -> *mut SubRoomDspHandle {
     let res = catch_unwind(|| {
@@ -173,6 +177,9 @@ pub unsafe extern "C" fn sub_roomdsp_load_srd1(
         return SUB_ROOMDSP_ERR_NULL;
     }
     let h = &mut *handle;
+    if !u8_slice_len_ok(len) {
+        return h.set_err(SUB_ROOMDSP_ERR_INVALID, c"preset length exceeds isize::MAX");
+    }
     match catch_unwind(AssertUnwindSafe(|| {
         let bytes = slice::from_raw_parts(data, len);
         let preset = decode_srd1(bytes)?;
@@ -564,6 +571,70 @@ mod tests {
         load_ok(h, &long);
         unsafe {
             sub_roomdsp_destroy(h);
+        }
+    }
+
+    fn long_delay_preset(
+        lines: usize,
+        delay: u32,
+        sample_rate: u32,
+        matrix: MatrixKind,
+    ) -> RoomPreset {
+        RoomPreset {
+            hoa_order: HoaOrder::Order2,
+            matrix_kind: matrix,
+            ref_sample_rate: sample_rate,
+            gfdn: Some(GfdnLineConfig {
+                delays_samples: vec![delay; lines],
+                group_ids: vec![0; lines],
+                abs_bands: [0.2, 0.3, 0.4],
+                group_rt60_s: vec![2.0],
+                coupling: 0.3,
+            }),
+            ..RoomPreset::default()
+        }
+    }
+
+    #[test]
+    fn load_srd1_accepts_hadamard_16x50000_and_max_legal_delays() {
+        use sub_roomdsp_core::{MAX_DELAY_LINES, MAX_DELAY_SAMPLES};
+        let cases = [
+            (
+                48_000.0f32,
+                long_delay_preset(16, 50_000, 48_000, MatrixKind::Hadamard),
+            ),
+            (
+                768_000.0f32,
+                long_delay_preset(
+                    MAX_DELAY_LINES,
+                    (MAX_DELAY_SAMPLES - 1) as u32,
+                    768_000,
+                    MatrixKind::Hadamard,
+                ),
+            ),
+        ];
+        for (sr, preset) in cases {
+            let h = sub_roomdsp_create(sr, 2);
+            assert!(!h.is_null());
+            load_ok(h, &preset);
+            unsafe {
+                let send = [1.0f32, 0.0, 0.0, 0.0];
+                let mut left = [0.0f32; 4];
+                let mut right = [0.0f32; 4];
+                assert_eq!(
+                    sub_roomdsp_process_block(
+                        h,
+                        send.as_ptr(),
+                        left.as_mut_ptr(),
+                        right.as_mut_ptr(),
+                        4
+                    ),
+                    SUB_ROOMDSP_OK
+                );
+                assert!(left.iter().all(|v| v.is_finite()));
+                assert!(right.iter().all(|v| v.is_finite()));
+                sub_roomdsp_destroy(h);
+            }
         }
     }
 }

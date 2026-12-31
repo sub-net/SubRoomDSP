@@ -2,15 +2,14 @@
 //! and 1st-order directional early reflections into a shared HOA bus.
 
 #[cfg(feature = "alloc")]
-use alloc::vec;
-#[cfg(feature = "alloc")]
 use alloc::vec::Vec;
 
 use crate::hoa::{hoa_weights, HoaOrder};
 use crate::simd::{axpy_in_place_scalar, fwht_in_place, shape_delay_lines};
 use crate::{
-    finite, min_gfdn_delay_samples, rescale_alpha, RoomError, DEFAULT_SPEED_OF_SOUND_MPS,
-    LFO_MODULATION_S, MAX_DELAY_LINES, MAX_DELAY_SAMPLES, MAX_GROUPS, MAX_SAMPLE_RATE_HZ,
+    finite, gfdn_delay_storage_samples, gfdn_line_is_modulated, gfdn_mod_pad_samples,
+    min_gfdn_delay_samples, rescale_alpha, RoomError, DEFAULT_SPEED_OF_SOUND_MPS, LFO_MODULATION_S,
+    MAX_DELAY_LINES, MAX_DELAY_SAMPLES, MAX_ENGINE_DELAY_BUF, MAX_GROUPS, MAX_SAMPLE_RATE_HZ,
     MIN_SAMPLE_RATE_HZ, REF_SAMPLE_RATE_HZ,
 };
 
@@ -313,7 +312,7 @@ impl<const N: usize, const MAX_BUF: usize> CoupledGfdn<N, MAX_BUF> {
             #[cfg(not(feature = "alloc"))]
             delay_mem: [0.0; MAX_BUF],
             #[cfg(feature = "alloc")]
-            delay_mem: vec![0.0; MAX_BUF],
+            delay_mem: Vec::new(),
             offsets: [0; N],
             lengths: [0; N],
             delays: [0; N],
@@ -419,14 +418,28 @@ impl<const N: usize, const MAX_BUF: usize> CoupledGfdn<N, MAX_BUF> {
             }
         }
         let mod_samples = LFO_MODULATION_S * sample_rate_hz;
-        let mod_pad = (libm::ceilf(mod_samples) as usize) + 2;
+        let mod_pad = gfdn_mod_pad_samples(sample_rate_hz);
         let min_delay = min_gfdn_delay_samples(sample_rate_hz);
-        let mut cursor = 0usize;
-        for i in 0..N {
-            let d = delays[i];
+        for &d in delays {
             if d < min_delay || d >= MAX_DELAY_SAMPLES {
                 return Err(RoomError::InvalidDelayConfig);
             }
+        }
+        let needed = gfdn_delay_storage_samples(delays, sample_rate_hz)?;
+        if needed > MAX_BUF || needed > MAX_ENGINE_DELAY_BUF {
+            return Err(RoomError::BufferTooSmall);
+        }
+        #[cfg(feature = "alloc")]
+        {
+            self.delay_mem.clear();
+            self.delay_mem
+                .try_reserve(needed)
+                .map_err(|_| RoomError::BufferTooSmall)?;
+            self.delay_mem.resize(needed, 0.0);
+        }
+        let mut cursor = 0usize;
+        for i in 0..N {
+            let d = delays[i];
             // Always reserve LFO headroom so enabling modulation later cannot
             // form a negative tap or wrap past the nominal delay.
             let extra = if Self::is_modulated_line(i) {
@@ -434,14 +447,17 @@ impl<const N: usize, const MAX_BUF: usize> CoupledGfdn<N, MAX_BUF> {
             } else {
                 0
             };
-            let line_len = d + extra;
-            if cursor + line_len > MAX_BUF {
+            let line_len = d.checked_add(extra).ok_or(RoomError::BufferTooSmall)?;
+            let next = cursor
+                .checked_add(line_len)
+                .ok_or(RoomError::BufferTooSmall)?;
+            if next > needed || next > MAX_BUF {
                 return Err(RoomError::BufferTooSmall);
             }
             self.offsets[i] = cursor;
             self.lengths[i] = line_len;
             self.delays[i] = d;
-            cursor += line_len;
+            cursor = next;
         }
         self.sample_rate = sample_rate_hz;
         self.matrix_kind = matrix;
@@ -532,7 +548,7 @@ impl<const N: usize, const MAX_BUF: usize> CoupledGfdn<N, MAX_BUF> {
 
     #[inline]
     fn is_modulated_line(i: usize) -> bool {
-        matches!(i, 1 | 4 | 7 | 10) && i < N
+        gfdn_line_is_modulated(i) && i < N
     }
 
     #[inline]

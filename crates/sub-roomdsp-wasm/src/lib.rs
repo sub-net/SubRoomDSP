@@ -97,3 +97,63 @@ pub fn analyze_rt60_json(ir: &[f32], sample_rate_hz: f32) -> Result<String, JsVa
         compute_rt60_edc(ir, sample_rate_hz).map_err(|e| JsValue::from_str(&e.to_string()))?;
     Ok(format!("{{\"rt60_s\":{rt60:.6},\"samples\":{}}}", ir.len()))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sub_roomdsp_core::{
+        encode_srd1, GfdnLineConfig, HoaOrder, MatrixKind, RoomPreset, MAX_DELAY_LINES,
+        MAX_DELAY_SAMPLES,
+    };
+
+    fn long_delay_preset(
+        lines: usize,
+        delay: u32,
+        sample_rate: u32,
+        matrix: MatrixKind,
+    ) -> RoomPreset {
+        RoomPreset {
+            hoa_order: HoaOrder::Order2,
+            matrix_kind: matrix,
+            ref_sample_rate: sample_rate,
+            gfdn: Some(GfdnLineConfig {
+                delays_samples: vec![delay; lines],
+                group_ids: vec![0; lines],
+                abs_bands: [0.2, 0.3, 0.4],
+                group_rt60_s: vec![2.0],
+                coupling: 0.3,
+            }),
+            ..RoomPreset::default()
+        }
+    }
+
+    #[test]
+    fn load_srd1_accepts_hadamard_16x50000_and_max_legal_delays() {
+        let cases = [
+            (
+                48_000.0f32,
+                long_delay_preset(16, 50_000, 48_000, MatrixKind::Hadamard),
+            ),
+            (
+                768_000.0f32,
+                long_delay_preset(
+                    MAX_DELAY_LINES,
+                    (MAX_DELAY_SAMPLES - 1) as u32,
+                    768_000,
+                    MatrixKind::Hadamard,
+                ),
+            ),
+        ];
+        for (sr, preset) in cases {
+            let bytes = encode_srd1(&preset).unwrap();
+            let mut engine = RoomEngine::new(sr, 2).expect("create wasm engine");
+            engine.load_srd1(&bytes).expect("wasm preset load");
+            let send = [1.0f32, 0.0, 0.0, 0.0];
+            let mut left = [0.0f32; 4];
+            let mut right = [0.0f32; 4];
+            engine.process_stereo_block(&send, &mut left, &mut right);
+            assert!(left.iter().all(|v| v.is_finite()));
+            assert!(right.iter().all(|v| v.is_finite()));
+        }
+    }
+}

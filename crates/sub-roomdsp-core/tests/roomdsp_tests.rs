@@ -736,3 +736,76 @@ fn srd1_nan_and_truncated_payloads_fail_closed() {
     nan[60..64].copy_from_slice(&hc.to_le_bytes());
     assert_eq!(decode_srd1(&nan).unwrap_err(), RoomError::InvalidHeader);
 }
+
+#[cfg(feature = "alloc")]
+fn long_delay_preset(
+    lines: usize,
+    delay: u32,
+    sample_rate: u32,
+    matrix: MatrixKind,
+) -> sub_roomdsp_core::RoomPreset {
+    use sub_roomdsp_core::{GfdnLineConfig, HoaOrder, RoomPreset};
+    RoomPreset {
+        hoa_order: HoaOrder::Order2,
+        matrix_kind: matrix,
+        ref_sample_rate: sample_rate,
+        gfdn: Some(GfdnLineConfig {
+            delays_samples: vec![delay; lines],
+            group_ids: vec![0; lines],
+            abs_bands: [0.2, 0.3, 0.4],
+            group_rt60_s: vec![2.0],
+            coupling: 0.3,
+        }),
+        ..RoomPreset::default()
+    }
+}
+
+#[cfg(feature = "alloc")]
+#[test]
+fn legal_long_delay_presets_decode_and_render() {
+    use sub_roomdsp_core::{
+        apply_runtime_preset, decode_srd1, encode_srd1, gfdn_delay_storage_samples, HoaDecoder,
+        HoaOrder, MatrixKind, RuntimeGfdn, MAX_DELAY_LINES, MAX_DELAY_SAMPLES, MAX_HRTF_TAPS,
+    };
+
+    let cases = [
+        long_delay_preset(16, 50_000, 48_000, MatrixKind::Hadamard),
+        long_delay_preset(
+            MAX_DELAY_LINES,
+            (MAX_DELAY_SAMPLES - 1) as u32,
+            768_000,
+            MatrixKind::Hadamard,
+        ),
+    ];
+    for preset in cases {
+        let bytes = encode_srd1(&preset).unwrap();
+        let decoded = decode_srd1(&bytes).unwrap();
+        let delays: Vec<usize> = decoded
+            .gfdn
+            .as_ref()
+            .unwrap()
+            .delays_samples
+            .iter()
+            .map(|&d| d as usize)
+            .collect();
+        let sr = decoded.ref_sample_rate as f32;
+        let needed = gfdn_delay_storage_samples(&delays, sr).unwrap();
+        assert!(needed > 786_432);
+
+        let mut gfdn = RuntimeGfdn::new(12).unwrap();
+        gfdn.configure(
+            48_000.0,
+            &DEFAULT_DELAYS_12_48K,
+            MatrixKind::HouseholderCoupled,
+        )
+        .unwrap();
+        let mut dec =
+            Box::new(HoaDecoder::<16, MAX_HRTF_TAPS>::new(HoaOrder::Order2, 48_000.0).unwrap());
+        apply_runtime_preset(&mut gfdn, &mut dec, &decoded, sr).unwrap();
+        assert_eq!(gfdn.line_count(), delays.len());
+        let mut hoa = [0.0f32; 16];
+        gfdn.process_into_hoa(1.0, &mut hoa);
+        let (l, r) = dec.decode_binaural(&hoa);
+        assert!(l.is_finite() && r.is_finite());
+    }
+}
