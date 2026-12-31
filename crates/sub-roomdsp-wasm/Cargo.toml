@@ -1,0 +1,23 @@
+[package]
+name = "sub-roomdsp-wasm"
+description = "Pure-Rust WebAssembly (wasm-bindgen) bindings for SubRoomDSP"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+repository.workspace = true
+authors.workspace = true
+readme = "../../README.md"
+keywords = ["audio", "ambisonics", "wasm", "webassembly", "dsp"]
+categories = ["multimedia::audio", "wasm", "algorithms"]
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = []
+simd = ["sub-roomdsp-core/simd"]
+
+[dependencies]
+sub-roomdsp-core = { path = "../sub-roomdsp-core", features = ["alloc"] }
+wasm-bindgen = "0.2"

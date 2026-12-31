@@ -1,0 +1,25 @@
+[package]
+name = "sub-roomdsp-core"
+description = "SubRoomDSP: no_std zero-allocation coupled GFDN reverberator, SDN, directional early reflections, HOA1-HOA3 ACN/SN3D bus, and Masked-MagLS/iMagLS/VBAP decoders"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+repository.workspace = true
+authors.workspace = true
+readme = "../../README.md"
+keywords = ["dsp", "audio", "ambisonics", "reverb", "no-std"]
+categories = ["multimedia::audio", "algorithms", "no-std"]
+
+[lib]
+path = "src/lib.rs"
+crate-type = ["lib"]
+
+[features]
+default = []
+alloc = []
+std = ["alloc"]
+simd = []
+
+[dependencies]
+libm = "0.2"

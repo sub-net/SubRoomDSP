@@ -1,0 +1,24 @@
+[package]
+name = "sub-roomdsp-wgpu"
+description = "Portable offline wgpu WGSL compute backend for SubRoomDSP ARIR image-source baking, Masked-MagLS/iMagLS optimization, and batch FDN rendering"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+repository.workspace = true
+authors.workspace = true
+readme = "../../README.md"
+keywords = ["audio", "ambisonics", "wgpu", "wgsl", "dsp"]
+categories = ["multimedia::audio", "algorithms", "graphics"]
+
+[dependencies]
+bytemuck = { version = "1.24", features = ["derive"] }
+sub-roomdsp-core = { version = "0.1.0", path = "../sub-roomdsp-core", default-features = false }
+wgpu = "24"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+pollster = "0.4"
+
+[dev-dependencies]
+naga = { version = "24", features = ["wgsl-in"] }
+sub-roomdsp-core = { version = "0.1.0", path = "../sub-roomdsp-core", features = ["std"] }

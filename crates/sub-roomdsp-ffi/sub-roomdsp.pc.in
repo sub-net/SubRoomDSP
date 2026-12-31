@@ -1,0 +1,12 @@
+prefix=@PREFIX@
+exec_prefix=${prefix}
+libdir=@LIBDIR@
+includedir=@INCLUDEDIR@
+
+Name: sub-roomdsp
+Description: SubRoomDSP zero-allocation coupled GFDN reverberator and HOA1-HOA3 spatial audio library
+URL: https://git.exil.es/algo/SubRoomDSP
+Version: @VERSION@
+Libs: -L${libdir} -lsub_roomdsp
+Libs.private: -lpthread -ldl -lm
+Cflags: -I${includedir}

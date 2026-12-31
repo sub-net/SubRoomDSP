@@ -1,0 +1,76 @@
+#include "sub_roomdsp.h"
+
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+
+int main(void) {
+    SubRoomDspHandle *h = sub_roomdsp_create(48000.0f, 2);
+    if (h == NULL) {
+        fprintf(stderr, "sub_roomdsp_create failed\n");
+        return 1;
+    }
+
+    SubRoomDspParams p;
+    p.sky_openness = 0.1f;
+    p.mfp_m = 12.0f;
+    p.abs_low = 0.2f;
+    p.abs_mid = 0.3f;
+    p.abs_high = 0.4f;
+    p.coupling = 0.25f;
+    p.rt60_s = 1.4f;
+    p.intensity = 1.0f;
+
+    if (sub_roomdsp_set_params(h, &p) != SUB_ROOMDSP_OK) {
+        fprintf(stderr, "set_params error: %s\n", sub_roomdsp_error(h));
+        sub_roomdsp_destroy(h);
+        return 1;
+    }
+
+    float send[256];
+    float out_l[256];
+    float out_r[256];
+    for (size_t i = 0; i < 256; ++i) {
+        send[i] = (i == 0) ? 1.0f : 0.0f;
+        out_l[i] = 0.0f;
+        out_r[i] = 0.0f;
+    }
+    if (sub_roomdsp_process_block(h, send, out_l, out_r, 256) != SUB_ROOMDSP_OK) {
+        fprintf(stderr, "process_block error: %s\n", sub_roomdsp_error(h));
+        sub_roomdsp_destroy(h);
+        return 1;
+    }
+
+    for (size_t i = 0; i < 256; ++i) {
+        if (!isfinite(out_l[i]) || !isfinite(out_r[i])) {
+            fprintf(stderr, "non-finite sample at %lu\n", (unsigned long)i);
+            sub_roomdsp_destroy(h);
+            return 1;
+        }
+    }
+
+    float hoa[9] = {1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.866f};
+    float bl = 0.0f, br = 0.0f;
+    if (sub_roomdsp_decode_hoa_binaural(h, hoa, 9, &bl, &br) != SUB_ROOMDSP_OK) {
+        fprintf(stderr, "decode_hoa_binaural failed\n");
+        sub_roomdsp_destroy(h);
+        return 1;
+    }
+
+    float spk[2] = {0.0f, 0.0f};
+    if (sub_roomdsp_decode_hoa_vbap(h, hoa, 9, spk, 2) != SUB_ROOMDSP_OK) {
+        fprintf(stderr, "decode_hoa_vbap failed\n");
+        sub_roomdsp_destroy(h);
+        return 1;
+    }
+
+    if (sub_roomdsp_error_code(h) != SUB_ROOMDSP_OK) {
+        fprintf(stderr, "unexpected error code\n");
+        sub_roomdsp_destroy(h);
+        return 1;
+    }
+
+    sub_roomdsp_destroy(h);
+    printf("smoke_c_ffi: ok\n");
+    return 0;
+}

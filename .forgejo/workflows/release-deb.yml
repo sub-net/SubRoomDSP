@@ -1,0 +1,182 @@
+name: Release Debian Packages
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag to package (defaults to the workspace version)
+        required: false
+        default: ''
+
+concurrency:
+  group: subroomdsp-release-deb
+  cancel-in-progress: false
+
+jobs:
+  release-deb:
+    runs-on: linux-amd64
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Resolve version
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [[ "${EVENT_NAME}" == "push" && "${REF_TYPE}" == "tag" ]]; then
+            tag="${REF_NAME}"
+          elif [[ -n "${INPUT_TAG}" ]]; then
+            tag="${INPUT_TAG}"
+          else
+            tag="v$(awk -F'"' '/^version[[:space:]]*=[[:space:]]*"/ { print $2; exit }' Cargo.toml)"
+          fi
+          if [[ ! "${tag}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "error: invalid tag ${tag}" >&2
+            exit 1
+          fi
+          if [[ "${EVENT_NAME}" == "workflow_dispatch" ]]; then
+            git fetch --tags --force origin
+            git checkout --detach "refs/tags/${tag}^{commit}"
+          fi
+          ver="${tag#v}"
+          ws="$(awk -F'"' '/^version[[:space:]]*=[[:space:]]*"/ { print $2; exit }' Cargo.toml)"
+          hdr="$(awk -F'"' '/^#define SUB_ROOMDSP_VERSION_STRING[[:space:]]+"/ { print $2; exit }' crates/sub-roomdsp-ffi/include/sub_roomdsp.h)"
+          if [[ "${ver}" != "${ws}" || "${ver}" != "${hdr}" ]]; then
+            echo "error: tag ${ver} does not match workspace ${ws} or header ${hdr}" >&2
+            exit 1
+          fi
+          echo "version=${ver}" >> "${GITHUB_OUTPUT}"
+          echo "arch=$(dpkg-architecture -qDEB_HOST_ARCH 2>/dev/null || dpkg --print-architecture)" >> "${GITHUB_OUTPUT}"
+          echo "multiarch=$(dpkg-architecture -qDEB_HOST_MULTIARCH)" >> "${GITHUB_OUTPUT}"
+      - name: Build release artifacts (x86-64-v3 + PGO CLI)
+        run: |
+          set -euo pipefail
+          export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
+          host_triple="$(rustc -vV | awk '/^host:/ { print $2 }')"
+          sysroot="$(rustc --print sysroot)"
+          llvm_profdata="${sysroot}/lib/rustlib/${host_triple}/bin/llvm-profdata"
+          if [[ ! -x "${llvm_profdata}" ]]; then
+            flock "${RUSTUP_HOME:-$HOME/.rustup}/.llvm-tools.lock" \
+              bash -c 'test -x "$1" || rustup component add llvm-tools' _ "${llvm_profdata}"
+          fi
+          test -x "${llvm_profdata}"
+
+          target_dir="${RUNNER_TEMP}/subroomdsp-release-target"
+          pgo_dir="${RUNNER_TEMP}/subroomdsp-release-pgo"
+          rm -rf "${target_dir}" "${pgo_dir}"
+          mkdir -p "${target_dir}" "${pgo_dir}"
+
+          CARGO_TARGET_DIR="${pgo_dir}/gen" \
+            RUSTFLAGS="-C target-cpu=x86-64-v3 -C profile-generate=${pgo_dir}/prof" \
+            cargo build --locked --profile release-pgo -p sub-roomdsp-cli --bin sub-roomdsp
+          "${pgo_dir}/gen/release-pgo/sub-roomdsp" bench >/dev/null
+          "${llvm_profdata}" merge -o "${pgo_dir}/merged.profdata" "${pgo_dir}/prof"
+
+          CARGO_TARGET_DIR="${pgo_dir}/use" \
+            RUSTFLAGS="-C target-cpu=x86-64-v3 -C profile-use=${pgo_dir}/merged.profdata" \
+            cargo build --locked --profile release-pgo -p sub-roomdsp-cli --bin sub-roomdsp
+
+          # FFI libraries keep `--release` (panic=unwind) so `catch_unwind` boundaries work.
+          export CARGO_TARGET_DIR="${target_dir}"
+          RUSTFLAGS="-C target-cpu=x86-64-v3" \
+            cargo build --locked --release -p sub-roomdsp-ffi --features simd
+          cp "${pgo_dir}/use/release-pgo/sub-roomdsp" "${CARGO_TARGET_DIR}/release/sub-roomdsp"
+          rm -rf "${pgo_dir}"
+          echo "RELEASE_BIN_DIR=${CARGO_TARGET_DIR}/release" >> "${GITHUB_ENV}"
+      - name: Build Debian packages
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          ARCH: ${{ steps.meta.outputs.arch }}
+          MULTIARCH: ${{ steps.meta.outputs.multiarch }}
+        run: |
+          set -euo pipefail
+          dist="${RUNNER_TEMP}/subroomdsp-dist"
+          rm -rf "${dist}"
+          mkdir -p "${dist}"
+          packaging/build-debs.sh \
+            --out-dir "${dist}" \
+            --bin-dir "${RELEASE_BIN_DIR}" \
+            --version "${VERSION}" \
+            --arch "${ARCH}" \
+            --multiarch "${MULTIARCH}"
+          for f in \
+            "sub-roomdsp_${VERSION}-1_${ARCH}.deb" \
+            "libsubroomdsp0_${VERSION}-1_${ARCH}.deb" \
+            "libsubroomdsp-dev_${VERSION}-1_${ARCH}.deb"; do
+            test -f "${dist}/${f}"
+            dpkg-deb -I "${dist}/${f}"
+            dpkg-deb -c "${dist}/${f}"
+          done
+          (cd "${dist}" && sha256sum -c SHA256SUMS)
+          echo "DIST_DIR=${dist}" >> "${GITHUB_ENV}"
+      - name: Mirror release and assets to GitHub
+        if: success()
+        env:
+          GH_RELEASE_MIRROR_TOKEN: ${{ secrets.GH_RELEASE_MIRROR_TOKEN }}
+          RELEASE_TAG: v${{ steps.meta.outputs.version }}
+          CANONICAL_REPO: ${{ github.repository }}
+          GH_TARGET_REPO: sub-net/SubRoomDSP
+        run: |
+          set -euo pipefail
+          if [ -z "${GH_RELEASE_MIRROR_TOKEN:-}" ]; then
+            echo "GH_RELEASE_MIRROR_TOKEN not configured — skipping GitHub release mirror"
+            exit 0
+          fi
+          python3 - "${DIST_DIR}" <<'PY'
+          import json
+          import os
+          import sys
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+
+          token = os.environ["GH_RELEASE_MIRROR_TOKEN"]
+          tag = os.environ["RELEASE_TAG"]
+          gh_repo = os.environ["GH_TARGET_REPO"]
+          canonical = os.environ["CANONICAL_REPO"]
+          files = sorted(os.path.join(sys.argv[1], e) for e in os.listdir(sys.argv[1]) if os.path.isfile(os.path.join(sys.argv[1], e)))
+          def gh_req(method, url, body=None, content_type="application/json"):
+              data = json.dumps(body).encode() if isinstance(body, dict) else body
+              req = urllib.request.Request(url, data=data, method=method)
+              req.add_header("Authorization", f"Bearer {token}")
+              req.add_header("Accept", "application/vnd.github+json")
+              req.add_header("X-GitHub-Api-Version", "2022-11-28")
+              req.add_header("User-Agent", "sub-net-release-mirror")
+              if data is not None and content_type:
+                  req.add_header("Content-Type", content_type)
+              try:
+                  with urllib.request.urlopen(req, timeout=120) as resp:
+                      raw = resp.read().decode()
+                      return resp.status, json.loads(raw) if raw else None
+              except urllib.error.HTTPError as e:
+                  return e.code, e.read().decode(errors="replace")
+          api = f"https://api.github.com/repos/{gh_repo}"
+          tag_q = urllib.parse.quote(tag, safe="")
+          st, rel = gh_req("GET", f"{api}/releases/tags/{tag_q}")
+          if st == 404:
+              st, rel = gh_req("POST", f"{api}/releases", {"tag_name": tag, "name": f"SubRoomDSP {tag}", "body": f"Mirrored release `{tag}`.\n\nCanonical: <https://git.exil.es/{canonical}/releases/tag/{tag}>", "draft": False, "prerelease": False})
+              if st not in (200, 201) or not isinstance(rel, dict):
+                  raise SystemExit(f"create GitHub release failed: HTTP {st} {rel}")
+          elif st != 200 or not isinstance(rel, dict):
+              raise SystemExit(f"query GitHub release failed: HTTP {st} {rel}")
+          rel_id = rel["id"]
+          existing = {a["name"]: a["id"] for a in rel.get("assets", [])}
+          for path in files:
+              name = os.path.basename(path)
+              if name in existing:
+                  gh_req("DELETE", f"{api}/releases/assets/{existing[name]}")
+              payload = open(path, "rb").read()
+              up_url = f"https://uploads.github.com/repos/{gh_repo}/releases/{rel_id}/assets?name={urllib.parse.quote(name, safe='')}"
+              ust, ures = gh_req("POST", up_url, body=payload, content_type="application/octet-stream")
+              if ust not in (200, 201):
+                  raise SystemExit(f"upload GitHub asset {name} failed: HTTP {ust} {ures}")
+          PY

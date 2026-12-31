@@ -1,0 +1,23 @@
+[package]
+name = "sub-roomdsp-ffi"
+description = "Panic-safe C99 FFI bindings (cdylib + staticlib + rlib) for SubRoomDSP"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+repository.workspace = true
+authors.workspace = true
+readme = "../../README.md"
+keywords = ["audio", "ambisonics", "reverb", "ffi", "c99"]
+categories = ["multimedia::audio", "api-bindings", "algorithms"]
+
+[lib]
+name = "sub_roomdsp"
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[features]
+default = ["simd"]
+simd = ["sub-roomdsp-core/std", "sub-roomdsp-core/simd"]
+
+[dependencies]
+sub-roomdsp-core = { path = "../sub-roomdsp-core", features = ["std"] }

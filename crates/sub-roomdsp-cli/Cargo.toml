@@ -1,0 +1,25 @@
+[package]
+name = "sub-roomdsp-cli"
+description = "Command-line preset inspector, verifier, IR renderer, RT60 analyzer, MagLS baker, and benchmark tool for SubRoomDSP"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+repository.workspace = true
+authors.workspace = true
+readme = "../../README.md"
+keywords = ["audio", "ambisonics", "reverb", "dsp", "cli"]
+categories = ["command-line-utilities", "multimedia::audio", "algorithms"]
+
+[[bin]]
+name = "sub-roomdsp"
+path = "src/main.rs"
+
+[features]
+default = ["simd"]
+simd = ["sub-roomdsp-core/simd"]
+gpu = ["dep:sub-roomdsp-wgpu"]
+
+[dependencies]
+sub-roomdsp-core = { path = "../sub-roomdsp-core", features = ["std"] }
+sub-roomdsp-wgpu = { version = "0.1.0", path = "../sub-roomdsp-wgpu", optional = true }
