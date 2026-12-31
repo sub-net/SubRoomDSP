@@ -262,13 +262,11 @@ pub unsafe extern "C" fn sub_roomdsp_process_block(
         let input = slice::from_raw_parts(send_mono, frames);
         let left = slice::from_raw_parts_mut(out_left.cast::<MaybeUninit<f32>>(), frames);
         let right = slice::from_raw_parts_mut(out_right.cast::<MaybeUninit<f32>>(), frames);
-        for i in 0..frames {
-            let mut hoa = [0.0f32; 16];
-            h.gfdn.process_into_hoa(input[i], &mut hoa);
-            let (dl, dr) = h.decoder.decode_binaural(&hoa);
-            left[i].write(dl);
-            right[i].write(dr);
-        }
+        h.gfdn
+            .process_stereo_block(&mut h.decoder, input, |i, dl, dr| {
+                left[i].write(dl);
+                right[i].write(dr);
+            });
     })) {
         Ok(()) => SUB_ROOMDSP_OK,
         Err(_) => h.set_err(SUB_ROOMDSP_ERR_PANIC, c"panic in sub_roomdsp_process_block"),

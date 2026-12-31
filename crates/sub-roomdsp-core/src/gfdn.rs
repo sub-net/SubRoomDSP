@@ -5,7 +5,7 @@
 use alloc::vec::Vec;
 
 use crate::hoa::{hoa_weights, HoaOrder};
-use crate::simd::{axpy_in_place_scalar, fwht_in_place, shape_delay_lines};
+use crate::simd::{axpy_in_place_scalar, fwht_in_place, shape_delay_lines_scalar};
 use crate::{
     finite, gfdn_delay_storage_samples, gfdn_line_is_modulated, gfdn_mod_pad_samples,
     min_gfdn_delay_samples, rescale_alpha, RoomError, DEFAULT_SPEED_OF_SOUND_MPS, LFO_MODULATION_S,
@@ -608,6 +608,10 @@ impl<const N: usize, const MAX_BUF: usize> CoupledGfdn<N, MAX_BUF> {
                 *w = finite(*w).clamp(-2.0, 2.0);
             }
         }
+        // Avoid visiting trailing silent taps on every frame.
+        while p.er_count > 0 && p.er_taps[p.er_count - 1].gain <= 1e-5 {
+            p.er_count -= 1;
+        }
         self.target = p;
 
         let enclosed = (1.0 - p.sky_openness).clamp(0.0, 1.0);
@@ -645,14 +649,8 @@ impl<const N: usize, const MAX_BUF: usize> CoupledGfdn<N, MAX_BUF> {
         }
     }
 
-    /// Process one mono send sample, injecting directional early reflections and
-    /// coupled GFDN tail directly into the shared `hoa` bus.
     #[inline]
-    pub fn process_into_hoa<const CH: usize>(&mut self, send_mono: f32, hoa: &mut [f32; CH]) {
-        if !self.configured {
-            return;
-        }
-        let send = finite(send_mono);
+    fn prepare_frame<const CH: usize>(&mut self, send: f32, hoa: &mut [f32; CH]) -> bool {
         self.cur_wet += (self.gains.wet - self.cur_wet) * self.slew;
         for g in 0..self.group_count {
             self.cur_fb[g] += (self.gains.fb[g] - self.cur_fb[g]) * self.slew;
@@ -690,55 +688,54 @@ impl<const N: usize, const MAX_BUF: usize> CoupledGfdn<N, MAX_BUF> {
             }
         }
 
-        // 2. Advance LFO phases and read all N delay lines with 3-band complementary absorption.
-        if self.lfo_enabled {
-            for (phase, inc) in self.lfo_phase.iter_mut().zip(self.lfo_inc) {
-                *phase += inc;
-                if *phase >= core::f32::consts::TAU {
-                    *phase -= core::f32::consts::TAU;
-                }
+        muted
+    }
+
+    #[inline]
+    fn next_delay(&mut self, i: usize) -> f32 {
+        let slot = Self::lfo_slot(i);
+        let phase = &mut self.lfo_phase[slot];
+        *phase += self.lfo_inc[slot];
+        if *phase >= core::f32::consts::TAU {
+            *phase -= core::f32::consts::TAU;
+        }
+        self.delays[i] as f32 + self.modulation_samples * libm::sinf(*phase)
+    }
+
+    #[inline]
+    fn modulated_tap(&mut self, i: usize, idx: usize, delay: f32) -> f32 {
+        let slot = Self::lfo_slot(i);
+        let len = self.lengths[i];
+        // Configured delay >= ceil(depth) + 4 and length includes
+        // ceil(depth) + 2 extra samples. Both neighbours fit in one wrap.
+        let integer = delay as i32;
+        let frac = (delay - integer as f32).min(0.999);
+        let d0 = integer as usize;
+        let p0 = if idx < d0 { idx + len - d0 } else { idx - d0 };
+        let p1 = if p0 == 0 { len - 1 } else { p0 - 1 };
+        let base = self.offsets[i];
+        let a = self.delay_mem[base + p0];
+        let b = self.delay_mem[base + p1];
+        match self.interp_mode {
+            InterpMode::Linear => a + (b - a) * frac,
+            InterpMode::ThiranAllPass => {
+                let coeff = (1.0 - frac) / (1.0 + frac);
+                let out = coeff * (a - self.thiran_state[slot]) + b;
+                self.thiran_state[slot] = out;
+                out
             }
         }
+    }
+
+    #[inline]
+    fn shape(&mut self, taps: &[f32; N]) -> [f32; N] {
         let g_low = (1.0 - self.cur_lf_damp * 0.42).clamp(0.55, 1.0);
         let g_mid = (1.0 - self.cur_mf_damp * 0.34).clamp(0.62, 1.0);
         let g_high = (1.0 - self.cur_hf_damp * 0.62).clamp(0.28, 1.0);
 
         let mut y = [0.0f32; N];
-        let mut taps = [0.0f32; N];
-        for (i, tap) in taps.iter_mut().enumerate() {
-            let base = self.offsets[i];
-            let len = self.lengths[i];
-            let idx = self.cursors[i];
-            *tap = if self.lfo_enabled && Self::is_modulated_line(i) {
-                let lfo_idx = Self::lfo_slot(i);
-                let mut mod_tap = (self.delays[i] as f32)
-                    + self.modulation_samples * libm::sinf(self.lfo_phase[lfo_idx]);
-                let max_tap = (len.saturating_sub(2)) as f32;
-                mod_tap = mod_tap.clamp(1.0, max_tap.max(1.0));
-                let d0 = libm::floorf(mod_tap) as usize;
-                let frac = (mod_tap - (d0 as f32)).clamp(0.0, 0.999);
-                let p0 = (idx + len - (d0 % len)) % len;
-                let p1 = (idx + len - ((d0 + 1) % len)) % len;
-                let a = self.delay_mem[base + p0];
-                let b = self.delay_mem[base + p1];
-                match self.interp_mode {
-                    InterpMode::Linear => a + (b - a) * frac,
-                    InterpMode::ThiranAllPass => {
-                        let coeff = (1.0 - frac) / (1.0 + frac);
-                        let out = coeff * (a - self.thiran_state[lfo_idx]) + b;
-                        self.thiran_state[lfo_idx] = out;
-                        out
-                    }
-                }
-            } else {
-                // Read the configured delay, not the padded circular length.
-                let d = self.delays[i];
-                let ridx = if idx >= d { idx - d } else { idx + len - d };
-                self.delay_mem[base + ridx]
-            };
-        }
-        shape_delay_lines(
-            &taps,
+        shape_delay_lines_scalar(
+            taps,
             &mut self.low_state,
             &mut self.lp_state,
             &mut self.hp_state,
@@ -751,6 +748,35 @@ impl<const N: usize, const MAX_BUF: usize> CoupledGfdn<N, MAX_BUF> {
             &mut y,
         );
 
+        y
+    }
+
+    /// Process one mono send sample, injecting directional early reflections and
+    /// coupled GFDN tail directly into the shared `hoa` bus.
+    #[inline]
+    pub fn process_into_hoa<const CH: usize>(&mut self, send_mono: f32, hoa: &mut [f32; CH]) {
+        if !self.configured {
+            return;
+        }
+        let send = finite(send_mono);
+        let muted = self.prepare_frame(send, hoa);
+        let mut taps = [0.0; N];
+        for (i, tap) in taps.iter_mut().enumerate() {
+            let idx = self.cursors[i];
+            *tap = if self.lfo_enabled && Self::is_modulated_line(i) {
+                let delay = self.next_delay(i);
+                self.modulated_tap(i, idx, delay)
+            } else {
+                let d = self.delays[i];
+                let ridx = if idx >= d {
+                    idx - d
+                } else {
+                    idx + self.lengths[i] - d
+                };
+                self.delay_mem[self.offsets[i] + ridx]
+            };
+        }
+        let y = self.shape(&taps);
         // 3. Apply unitary/orthogonal feedback matrix.
         let mut mixed = [0.0f32; N];
         match self.matrix_kind {
@@ -763,14 +789,18 @@ impl<const N: usize, const MAX_BUF: usize> CoupledGfdn<N, MAX_BUF> {
                     }
                     g_sum[g] = sum;
                 }
+                for (sum, count) in g_sum
+                    .iter_mut()
+                    .zip(self.group_counts)
+                    .take(self.group_count)
+                {
+                    *sum *= 2.0 / count.max(1) as f32;
+                }
                 for i in 0..N {
-                    let g = self.group_ids[i] as usize;
-                    let scale = 2.0 / (self.group_counts[g].max(1) as f32);
-                    mixed[i] = y[i] - g_sum[g] * scale;
+                    mixed[i] = y[i] - g_sum[self.group_ids[i] as usize];
                 }
                 let theta = (self.cur_coupling * 0.65).clamp(0.0, core::f32::consts::FRAC_PI_4);
-                let c_keep = libm::cosf(theta);
-                let c_cross = libm::sinf(theta);
+                let (c_cross, c_keep) = libm::sincosf(theta);
                 let mut pair = 0usize;
                 while pair + 1 < self.group_count {
                     let ga = pair;
@@ -856,8 +886,157 @@ impl<const N: usize, const MAX_BUF: usize> CoupledGfdn<N, MAX_BUF> {
     /// Process a block of mono send samples into planar/interleaved HOA frames with zero alloc.
     pub fn process_block<const CH: usize>(&mut self, send: &[f32], hoa_frames: &mut [[f32; CH]]) {
         let count = send.len().min(hoa_frames.len());
-        for i in 0..count {
+        if !self.configured {
+            return;
+        }
+        // Never read ahead across a feedback dependency. Include the deepest
+        // possible LFO excursion even if the current phase is near zero.
+        let depth = libm::ceilf(self.modulation_samples) as usize;
+        let independent = count >= TILE
+            && self.delays.iter().enumerate().all(|(i, &d)| {
+                d >= TILE
+                    + if self.lfo_enabled && Self::is_modulated_line(i) {
+                        depth
+                    } else {
+                        0
+                    }
+            });
+        let mut start = 0;
+        if independent {
+            while start + TILE <= count {
+                self.process_tile(
+                    &send[start..start + TILE],
+                    &mut hoa_frames[start..start + TILE],
+                );
+                start += TILE;
+            }
+        }
+        for i in start..count {
             self.process_into_hoa(send[i], &mut hoa_frames[i]);
+        }
+    }
+
+    fn process_tile<const CH: usize>(&mut self, send: &[f32], hoa: &mut [[f32; CH]]) {
+        let mut lines = [[0.0; TILE]; N];
+        for (i, line) in lines.iter_mut().enumerate() {
+            let len = self.lengths[i];
+            let cur = self.cursors[i];
+            if self.lfo_enabled && Self::is_modulated_line(i) {
+                let delays: Row = core::array::from_fn(|_| self.next_delay(i));
+                let d = delays[0] as i32;
+                let read = if cur >= d as usize {
+                    cur - d as usize
+                } else {
+                    cur + len - d as usize
+                };
+                // Slow modulation usually leaves the integer tap fixed. In
+                // that case both neighbours are contiguous SIMD loads.
+                if self.interp_mode == InterpMode::Linear
+                    && read > 0
+                    && read + TILE <= len
+                    && delays.iter().fold(true, |same, &v| {
+                        same & (v >= d as f32) & (v < (d + 1) as f32)
+                    })
+                {
+                    let start = self.offsets[i] + read;
+                    let samples = &self.delay_mem[start - 1..start + TILE];
+                    for j in 0..TILE {
+                        let frac = (delays[j] - d as f32).min(0.999);
+                        let a = samples[j + 1];
+                        line[j] = a + (samples[j] - a) * frac;
+                    }
+                } else {
+                    for (j, tap) in line.iter_mut().enumerate() {
+                        let idx = cur + j;
+                        *tap = self.modulated_tap(
+                            i,
+                            if idx >= len { idx - len } else { idx },
+                            delays[j],
+                        );
+                    }
+                }
+            } else {
+                let base = self.offsets[i];
+                let ring = &self.delay_mem[base..base + len];
+                let d = self.delays[i];
+                let read = if cur >= d { cur - d } else { cur + len - d };
+                if read + TILE <= len {
+                    line.copy_from_slice(&ring[read..read + TILE]);
+                } else {
+                    let first = len - read;
+                    line[..first].copy_from_slice(&ring[read..]);
+                    line[first..].copy_from_slice(&ring[..TILE - first]);
+                }
+            }
+        }
+
+        let mut coupling = [0.0; TILE];
+        let mut feedback = [[0.0; TILE]; MAX_GROUPS];
+        let mut input = [0.0; TILE];
+        let in_scale = 1.0 / libm::sqrtf(N as f32);
+        let tail = 0.24 / libm::sqrtf(N as f32 / 12.0);
+        for j in 0..TILE {
+            let x = finite(send[j]);
+            let muted = self.prepare_frame(x, &mut hoa[j]);
+            input[j] = x * in_scale;
+            coupling[j] = self.cur_coupling;
+            for (row, gain) in feedback.iter_mut().zip(self.cur_fb) {
+                row[j] = gain;
+            }
+            // The one-pole filters are recursive in time, independent across lines.
+            let taps = core::array::from_fn(|i| lines[i][j]);
+            let y = self.shape(&taps);
+            for (line, value) in lines.iter_mut().zip(y) {
+                line[j] = value;
+            }
+            if !muted {
+                let scale = self.cur_wet * tail;
+                for (&value, weights) in y.iter().zip(&self.line_hoa) {
+                    axpy_in_place_scalar(&mut hoa[j], &weights[..CH.min(16)], value * scale);
+                }
+            }
+        }
+
+        let mut mixed = [[0.0; TILE]; N];
+        Feedback {
+            kind: self.matrix_kind,
+            ids: &self.group_ids,
+            counts: &self.group_counts[..self.group_count],
+            members: self.group_members.as_flattened(),
+            custom: self
+                .custom_matrix_active
+                .then_some(self.custom_full.as_flattened()),
+            coupling: &coupling,
+        }
+        .apply(&lines, &mut mixed);
+
+        let boosted: Row = core::array::from_fn(|j| input[j] * (1.0 + 0.25 * coupling[j]));
+        let mut contaminated = false;
+        for (i, row) in mixed.iter_mut().enumerate() {
+            let group = self.group_ids[i] as usize;
+            let gain = &feedback[group];
+            let excitation = if group == 0 { &input } else { &boosted };
+            for j in 0..TILE {
+                let next = row[j] * gain[j] + excitation[j];
+                contaminated |= !next.is_finite();
+                row[j] = next.clamp(-8.0, 8.0);
+            }
+            let len = self.lengths[i];
+            let cur = self.cursors[i];
+            let base = self.offsets[i];
+            let ring = &mut self.delay_mem[base..base + len];
+            if cur + TILE < len {
+                ring[cur..cur + TILE].copy_from_slice(row);
+                self.cursors[i] = cur + TILE;
+            } else {
+                let first = len - cur;
+                ring[cur..].copy_from_slice(&row[..first]);
+                ring[..TILE - first].copy_from_slice(&row[first..]);
+                self.cursors[i] = TILE - first;
+            }
+        }
+        if contaminated {
+            self.reset_state();
         }
     }
 
@@ -879,5 +1058,142 @@ impl<const N: usize, const MAX_BUF: usize> CoupledGfdn<N, MAX_BUF> {
     /// Return whether LFO chorus modulation is enabled.
     pub fn lfo_enabled(&self) -> bool {
         self.lfo_enabled
+    }
+}
+const TILE: usize = 16;
+type Row = [f32; TILE];
+
+// Each row covers consecutive frames of one line. The fixed-size inner
+// loops vectorize across time without reassociating any channel reductions.
+// Share one kernel across all runtime line counts.
+struct Feedback<'a> {
+    kind: MatrixKind,
+    ids: &'a [u8],
+    counts: &'a [usize],
+    members: &'a [u8],
+    custom: Option<&'a [f32]>,
+    coupling: &'a Row,
+}
+
+impl Feedback<'_> {
+    fn apply(&self, y: &[Row], mixed: &mut [Row]) {
+        #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
+        {
+            #[target_feature(enable = "avx512f")]
+            fn avx512(f: &Feedback<'_>, y: &[Row], mixed: &mut [Row]) {
+                f.mix(y, mixed);
+            }
+            #[target_feature(enable = "avx2")]
+            fn avx2(f: &Feedback<'_>, y: &[Row], mixed: &mut [Row]) {
+                f.mix(y, mixed);
+            }
+            // SAFETY: cached runtime or compile-time ISA check for each call.
+            match crate::simd::x86_isa_level() {
+                4 => return unsafe { avx512(self, y, mixed) },
+                3 => return unsafe { avx2(self, y, mixed) },
+                _ => {}
+            }
+        }
+        // Native 4-wide lanes on SSE2, NEON and wasm simd128.
+        self.mix(y, mixed);
+    }
+
+    #[inline(always)]
+    fn mix(&self, y: &[Row], mixed: &mut [Row]) {
+        let n = y.len();
+        match self.kind {
+            MatrixKind::HouseholderCoupled => {
+                let mut sums = [[0.0; TILE]; MAX_GROUPS];
+                for (line, &id) in y.iter().zip(self.ids) {
+                    let sum = &mut sums[id as usize];
+                    for j in 0..TILE {
+                        sum[j] += line[j];
+                    }
+                }
+                for (sum, &count) in sums.iter_mut().zip(self.counts) {
+                    let scale = 2.0 / count.max(1) as f32;
+                    for x in sum {
+                        *x *= scale;
+                    }
+                }
+                for ((dst, line), &id) in mixed.iter_mut().zip(y).zip(self.ids) {
+                    let sum = &sums[id as usize];
+                    for j in 0..TILE {
+                        dst[j] = line[j] - sum[j];
+                    }
+                }
+                let mut keep = [0.0; TILE];
+                let mut cross = [0.0; TILE];
+                for j in 0..TILE {
+                    (cross[j], keep[j]) = libm::sincosf(self.coupling[j] * 0.65);
+                }
+                for (counts, members) in self
+                    .counts
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .zip(self.members.chunks_exact(2 * n))
+                {
+                    for k in 0..counts[0].min(counts[1]) {
+                        let ia = members[k] as usize;
+                        let ib = members[n + k] as usize;
+                        let a = mixed[ia];
+                        let b = mixed[ib];
+                        for j in 0..TILE {
+                            mixed[ia][j] = a[j] * keep[j] + b[j] * cross[j];
+                            mixed[ib][j] = b[j] * keep[j] - a[j] * cross[j];
+                        }
+                    }
+                }
+            }
+            MatrixKind::Hadamard => {
+                mixed.copy_from_slice(y);
+                let mut step = 1;
+                while step < n {
+                    for pair in mixed.chunks_exact_mut(2 * step) {
+                        let (lo, hi) = pair.split_at_mut(step);
+                        for (a, b) in lo.iter_mut().zip(hi) {
+                            for j in 0..TILE {
+                                (a[j], b[j]) = (a[j] + b[j], a[j] - b[j]);
+                            }
+                        }
+                    }
+                    step *= 2;
+                }
+                let norm = 1.0 / libm::sqrtf(n as f32);
+                for x in mixed.as_flattened_mut() {
+                    *x *= norm;
+                }
+            }
+            MatrixKind::Sdn => {
+                let mut sum = [0.0; TILE];
+                for line in y {
+                    for j in 0..TILE {
+                        sum[j] += line[j];
+                    }
+                }
+                let scale = 2.0 / n as f32;
+                for (dst, line) in mixed.iter_mut().zip(y) {
+                    for j in 0..TILE {
+                        dst[j] = sum[j] * scale - line[j];
+                    }
+                }
+            }
+            MatrixKind::CustomOrtho => {
+                if let Some(matrix) = self.custom {
+                    for (dst, row) in mixed.iter_mut().zip(matrix.chunks_exact(n)) {
+                        let mut sum = [0.0; TILE];
+                        for (&weight, line) in row.iter().zip(y) {
+                            for j in 0..TILE {
+                                sum[j] += weight * line[j];
+                            }
+                        }
+                        *dst = sum;
+                    }
+                } else {
+                    mixed.copy_from_slice(y);
+                }
+            }
+        }
     }
 }

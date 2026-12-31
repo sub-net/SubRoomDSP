@@ -9,7 +9,6 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::hoa::{HoaOrder, SpeakerLayout};
-use crate::simd::dot_product_stereo;
 use crate::{
     finite, rescale_alpha, RoomError, DEFAULT_HEAD_RADIUS_M, DEFAULT_SPEED_OF_SOUND_MPS,
     MAX_SAMPLE_RATE_HZ, MAX_SPEAKERS, MIN_SAMPLE_RATE_HZ,
@@ -66,22 +65,22 @@ pub struct HoaDecoder<const CH: usize, const MAX_TAPS: usize> {
     delay_slew: f32,
     shadow_alpha: f32,
     elev_alpha: f32,
-    // Optional SH-domain FIR state: reversed taps allow contiguous SIMD dot_product
-    // against a doubled circular history ring `[write_pos..write_pos + taps]`.
+    // Tap-major storage keeps independent channels in adjacent SIMD lanes.
+    // The history still splits at the cursor, preserving the two ordered sums.
     hrtf_taps: usize,
     hrtf_loaded: bool,
     #[cfg(not(feature = "alloc"))]
-    fir_l_rev: [[f32; MAX_TAPS]; CH],
+    fir_l_rev: [[f32; CH]; MAX_TAPS],
     #[cfg(not(feature = "alloc"))]
-    fir_r_rev: [[f32; MAX_TAPS]; CH],
+    fir_r_rev: [[f32; CH]; MAX_TAPS],
     #[cfg(not(feature = "alloc"))]
-    hist: [[f32; MAX_TAPS]; CH],
+    hist: [[f32; CH]; MAX_TAPS],
     #[cfg(feature = "alloc")]
-    fir_l_rev: Vec<f32>,
+    fir_l_rev: Vec<[f32; CH]>,
     #[cfg(feature = "alloc")]
-    fir_r_rev: Vec<f32>,
+    fir_r_rev: Vec<[f32; CH]>,
     #[cfg(feature = "alloc")]
-    hist: Vec<f32>,
+    hist: Vec<[f32; CH]>,
     hist_cursor: usize,
     // Configurable VBAP matrix stored row-major [ch * spk_count + s].
     spk_count: usize,
@@ -133,17 +132,17 @@ impl<const CH: usize, const MAX_TAPS: usize> HoaDecoder<CH, MAX_TAPS> {
             hrtf_taps: 0,
             hrtf_loaded: false,
             #[cfg(not(feature = "alloc"))]
-            fir_l_rev: [[0.0; MAX_TAPS]; CH],
+            fir_l_rev: [[0.0; CH]; MAX_TAPS],
             #[cfg(not(feature = "alloc"))]
-            fir_r_rev: [[0.0; MAX_TAPS]; CH],
+            fir_r_rev: [[0.0; CH]; MAX_TAPS],
             #[cfg(not(feature = "alloc"))]
-            hist: [[0.0; MAX_TAPS]; CH],
+            hist: [[0.0; CH]; MAX_TAPS],
             #[cfg(feature = "alloc")]
-            fir_l_rev: vec![0.0; CH * MAX_TAPS],
+            fir_l_rev: vec![[0.0; CH]; MAX_TAPS],
             #[cfg(feature = "alloc")]
-            fir_r_rev: vec![0.0; CH * MAX_TAPS],
+            fir_r_rev: vec![[0.0; CH]; MAX_TAPS],
             #[cfg(feature = "alloc")]
-            hist: vec![0.0; CH * MAX_TAPS],
+            hist: vec![[0.0; CH]; MAX_TAPS],
             hist_cursor: 0,
             spk_count: 2,
             vbap_matrix,
@@ -157,54 +156,6 @@ impl<const CH: usize, const MAX_TAPS: usize> HoaDecoder<CH, MAX_TAPS> {
         let scaled = 20.0 * (sample_rate_hz / 48_000.0);
         let max_d = (ITD_RING_LEN - 4) as f32;
         scaled.clamp(2.0, max_d)
-    }
-
-    #[inline]
-    fn fir_l_row(&self, c: usize) -> &[f32] {
-        #[cfg(not(feature = "alloc"))]
-        {
-            &self.fir_l_rev[c]
-        }
-        #[cfg(feature = "alloc")]
-        {
-            &self.fir_l_rev[c * MAX_TAPS..(c + 1) * MAX_TAPS]
-        }
-    }
-
-    #[inline]
-    fn fir_r_row(&self, c: usize) -> &[f32] {
-        #[cfg(not(feature = "alloc"))]
-        {
-            &self.fir_r_rev[c]
-        }
-        #[cfg(feature = "alloc")]
-        {
-            &self.fir_r_rev[c * MAX_TAPS..(c + 1) * MAX_TAPS]
-        }
-    }
-
-    #[inline]
-    fn hist_row(&self, c: usize) -> &[f32] {
-        #[cfg(not(feature = "alloc"))]
-        {
-            &self.hist[c]
-        }
-        #[cfg(feature = "alloc")]
-        {
-            &self.hist[c * MAX_TAPS..(c + 1) * MAX_TAPS]
-        }
-    }
-
-    #[inline]
-    fn hist_row_mut(&mut self, c: usize) -> &mut [f32] {
-        #[cfg(not(feature = "alloc"))]
-        {
-            &mut self.hist[c]
-        }
-        #[cfg(feature = "alloc")]
-        {
-            &mut self.hist[c * MAX_TAPS..(c + 1) * MAX_TAPS]
-        }
     }
 
     fn update_filter_coeffs(&mut self) {
@@ -235,24 +186,9 @@ impl<const CH: usize, const MAX_TAPS: usize> HoaDecoder<CH, MAX_TAPS> {
         self.hrtf_loaded = false;
         self.hrtf_taps = 0;
         self.hrtf_mode = HrtfMode::AnalyticalWoodworth;
-        #[cfg(not(feature = "alloc"))]
-        {
-            for row in &mut self.fir_l_rev {
-                row.fill(0.0);
-            }
-            for row in &mut self.fir_r_rev {
-                row.fill(0.0);
-            }
-            for row in &mut self.hist {
-                row.fill(0.0);
-            }
-        }
-        #[cfg(feature = "alloc")]
-        {
-            self.fir_l_rev.fill(0.0);
-            self.fir_r_rev.fill(0.0);
-            self.hist.fill(0.0);
-        }
+        self.fir_l_rev.fill([0.0; CH]);
+        self.fir_r_rev.fill([0.0; CH]);
+        self.hist.fill([0.0; CH]);
         self.hist_cursor = 0;
     }
 
@@ -290,19 +226,11 @@ impl<const CH: usize, const MAX_TAPS: usize> HoaDecoder<CH, MAX_TAPS> {
             let base_l = (c * 2) * taps;
             let base_r = (c * 2 + 1) * taps;
             for k in 0..taps {
-                #[cfg(not(feature = "alloc"))]
-                {
-                    self.fir_l_rev[c][taps - 1 - k] = planar_ch_ear_taps[base_l + k];
-                    self.fir_r_rev[c][taps - 1 - k] = planar_ch_ear_taps[base_r + k];
-                }
-                #[cfg(feature = "alloc")]
-                {
-                    self.fir_l_rev[c * MAX_TAPS + (taps - 1 - k)] = planar_ch_ear_taps[base_l + k];
-                    self.fir_r_rev[c * MAX_TAPS + (taps - 1 - k)] = planar_ch_ear_taps[base_r + k];
-                }
+                self.fir_l_rev[taps - 1 - k][c] = planar_ch_ear_taps[base_l + k];
+                self.fir_r_rev[taps - 1 - k][c] = planar_ch_ear_taps[base_r + k];
             }
-            self.hist_row_mut(c).fill(0.0);
         }
+        self.hist.fill([0.0; CH]);
         self.hist_cursor = 0;
         self.hrtf_taps = taps;
         self.hrtf_loaded = true;
@@ -346,16 +274,7 @@ impl<const CH: usize, const MAX_TAPS: usize> HoaDecoder<CH, MAX_TAPS> {
         self.shadow_lp_r = 0.0;
         self.elev_lp_l = 0.0;
         self.elev_lp_r = 0.0;
-        #[cfg(not(feature = "alloc"))]
-        {
-            for row in &mut self.hist {
-                row.fill(0.0);
-            }
-        }
-        #[cfg(feature = "alloc")]
-        {
-            self.hist.fill(0.0);
-        }
+        self.hist.fill([0.0; CH]);
         self.hist_cursor = 0;
     }
 
@@ -383,8 +302,9 @@ impl<const CH: usize, const MAX_TAPS: usize> HoaDecoder<CH, MAX_TAPS> {
     #[inline]
     fn read_frac(ring: &[f32; ITD_RING_LEN], write_cur: usize, delay_samples: f32) -> f32 {
         let d = delay_samples.clamp(1.0, (ITD_RING_LEN - 3) as f32);
-        let d0 = libm::floorf(d) as usize;
+        let d0 = d as i32; // Delay is positive, so truncation is floor.
         let frac = d - (d0 as f32);
+        let d0 = d0 as usize;
         let i0 = (write_cur + ITD_RING_LEN - d0) & (ITD_RING_LEN - 1);
         let i1 = (write_cur + ITD_RING_LEN - d0 - 1) & (ITD_RING_LEN - 1);
         let s0 = ring[i0];
@@ -471,37 +391,14 @@ impl<const CH: usize, const MAX_TAPS: usize> HoaDecoder<CH, MAX_TAPS> {
         let ch = self.order.channels().min(CH);
         let taps = self.hrtf_taps;
         let cur = self.hist_cursor;
-        let mut out_l = 0.0f32;
-        let mut out_r = 0.0f32;
-        for (c, &sample) in hoa.iter().enumerate().take(ch) {
-            let x = finite(sample);
-            // Oldest sample sits at `cur + 1`, newest sample sits at `cur + taps`.
-            // Contiguous slice `[0..taps]` when `cur == taps - 1`, else split into two
-            // reversed-tap-aligned segments so SIMD matches scalar lag order bit-for-bit.
-            self.hist_row_mut(c)[cur] = x;
-            let tail_len = taps - 1 - cur;
-            let (l_part, r_part) = if tail_len == 0 {
-                dot_product_stereo(
-                    &self.hist_row(c)[..taps],
-                    &self.fir_l_row(c)[..taps],
-                    &self.fir_r_row(c)[..taps],
-                )
-            } else {
-                let (l0, r0) = dot_product_stereo(
-                    &self.hist_row(c)[cur + 1..taps],
-                    &self.fir_l_row(c)[..tail_len],
-                    &self.fir_r_row(c)[..tail_len],
-                );
-                let (l1, r1) = dot_product_stereo(
-                    &self.hist_row(c)[..cur + 1],
-                    &self.fir_l_row(c)[tail_len..taps],
-                    &self.fir_r_row(c)[tail_len..taps],
-                );
-                (l0 + l1, r0 + r1)
-            };
-            out_l += l_part;
-            out_r += r_part;
-        }
+        self.hist[cur] = hoa.map(finite);
+        let (out_l, out_r) = crate::simd::convolve_stereo(
+            &self.hist[..taps],
+            &self.fir_l_rev[..taps],
+            &self.fir_r_rev[..taps],
+            cur + 1,
+            ch,
+        );
         self.hist_cursor = if cur + 1 == taps { 0 } else { cur + 1 };
         if !out_l.is_finite() || !out_r.is_finite() {
             self.reset();

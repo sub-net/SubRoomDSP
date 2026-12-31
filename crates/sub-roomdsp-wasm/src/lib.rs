@@ -64,13 +64,11 @@ impl RoomEngine {
         out_right: &mut [f32],
     ) {
         let n = send_mono.len().min(out_left.len()).min(out_right.len());
-        for i in 0..n {
-            let mut hoa = [0.0f32; 16];
-            self.gfdn.process_into_hoa(send_mono[i], &mut hoa);
-            let (dl, dr) = self.decoder.decode_binaural(&hoa);
-            out_left[i] = dl;
-            out_right[i] = dr;
-        }
+        self.gfdn
+            .process_stereo_block(&mut self.decoder, &send_mono[..n], |i, dl, dr| {
+                out_left[i] = dl;
+                out_right[i] = dr;
+            });
     }
 }
 

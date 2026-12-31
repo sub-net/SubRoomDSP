@@ -176,7 +176,6 @@ fn bench_gfdn_decode<const N: usize, const BUF: usize, const CH: usize, const TA
     custom: bool,
 ) -> (f64, f32) {
     let blocks = 200usize;
-    let block_len = 256usize;
     let mut gfdn = Box::new(CoupledGfdn::<N, BUF>::new());
     gfdn.configure(sr, delays, matrix).unwrap();
     if custom {
@@ -206,14 +205,16 @@ fn bench_gfdn_decode<const N: usize, const BUF: usize, const CH: usize, const TA
     }
     let mut sink = 0.0f32;
     let t0 = Instant::now();
-    for b in 0..blocks {
-        for i in 0..block_len {
-            let mut hoa = [0.0f32; CH];
-            let x = if b == 0 && i == 0 { 1.0 } else { 0.001 };
-            gfdn.process_into_hoa(x, &mut hoa);
-            let (l, r) = dec.decode_binaural(&hoa);
+    let mut send = [0.001; 256];
+    send[0] = 1.0;
+    for _ in 0..blocks {
+        let mut hoa = [[0.0; CH]; 256];
+        gfdn.process_block(&send, &mut hoa);
+        for frame in &hoa {
+            let (l, r) = dec.decode_binaural(frame);
             sink += l + r;
         }
+        send[0] = 0.001;
     }
     let ms = t0.elapsed().as_secs_f64() * 1000.0 / (blocks as f64);
     (ms, sink)
@@ -379,12 +380,15 @@ fn render_ir(args: &[String]) -> Result<(), String> {
     let frames = (sr * seconds.clamp(0.1, 10.0)) as usize;
     let mut left = vec![0.0f32; frames];
     let mut right = vec![0.0f32; frames];
-    for idx in 0..frames {
-        let mut hoa = [0.0f32; 16];
-        gfdn.process_into_hoa(if idx == 0 { 1.0 } else { 0.0 }, &mut hoa);
-        let (l, r) = dec.decode_binaural(&hoa);
-        left[idx] = l;
-        right[idx] = r;
+    let mut impulse = [0.0; 256];
+    impulse[0] = 1.0;
+    for start in (0..frames).step_by(impulse.len()) {
+        let n = impulse.len().min(frames - start);
+        gfdn.process_stereo_block(&mut dec, &impulse[..n], |i, l, r| {
+            left[start + i] = l;
+            right[start + i] = r;
+        });
+        impulse[0] = 0.0;
     }
     write_stereo_wav_f32(&out, sr as u32, &left, &right).map_err(|e| e.to_string())?;
     println!("rendered {frames} frames to {out}");
@@ -557,7 +561,6 @@ fn main() {
             let json = args.iter().any(|a| a == "--json");
             let sr = 48_000.0f32;
             let blocks = 400usize;
-            let block_len = 256usize;
 
             let mut gfdn12 = Box::new(CoupledGfdn::<12, 24_000>::new());
             gfdn12
@@ -584,14 +587,16 @@ fn main() {
             let mut dec9 = Box::new(HoaDecoder::<9, 64>::new(HoaOrder::Order2, sr).unwrap());
             let mut sink = 0.0f32;
             let t0 = Instant::now();
-            for b in 0..blocks {
-                for i in 0..block_len {
-                    let mut hoa = [0.0f32; 9];
-                    let x = if b == 0 && i == 0 { 1.0 } else { 0.001 };
-                    gfdn12.process_into_hoa(x, &mut hoa);
-                    let (l, r) = dec9.decode_binaural(&hoa);
+            let mut send = [0.001; 256];
+            send[0] = 1.0;
+            for _ in 0..blocks {
+                let mut hoa = [[0.0; 9]; 256];
+                gfdn12.process_block(&send, &mut hoa);
+                for frame in &hoa {
+                    let (l, r) = dec9.decode_binaural(frame);
                     sink += l + r;
                 }
+                send[0] = 0.001;
             }
             let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
             let ms_per_block = elapsed_ms / (blocks as f64);

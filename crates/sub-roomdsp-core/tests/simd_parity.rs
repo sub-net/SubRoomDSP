@@ -138,3 +138,103 @@ fn crc32c_matches_scalar_and_castagnoli() {
         assert_eq!(crc32c(&data), scalar, "crc n={n}");
     }
 }
+
+#[test]
+fn feedback_tiles_preserve_streaming_state_through_wraps_and_tails() {
+    use sub_roomdsp_core::{
+        gfdn::InterpMode, CoupledGfdn, EarlyReflectionTap, MatrixKind, ReverbSceneParams,
+    };
+    for kind in [
+        MatrixKind::HouseholderCoupled,
+        MatrixKind::Hadamard,
+        MatrixKind::CustomOrtho,
+        MatrixKind::Sdn,
+    ] {
+        let mut sample = CoupledGfdn::<8, 512>::new();
+        let mut block = CoupledGfdn::<8, 512>::new();
+        let mut params = ReverbSceneParams {
+            coupling: 0.6,
+            er_count: 1,
+            ..Default::default()
+        };
+        params.er_taps[0] = EarlyReflectionTap {
+            delay_samples_48k: 5,
+            gain: 0.4,
+            hf_damp: 0.2,
+            hoa_weights: [0.35; 16],
+        };
+        for g in [&mut sample, &mut block] {
+            g.configure_grouped(
+                48_000.0,
+                &[31, 30, 35, 37, 41, 43, 47, 53],
+                4,
+                &[3, 1, 2, 0, 2, 1, 1, 3],
+                kind,
+            )
+            .unwrap();
+            g.set_params(&params);
+            if kind == MatrixKind::CustomOrtho {
+                let matrix = core::array::from_fn(|i| {
+                    core::array::from_fn(|j| if i == j { 0.75 } else { -0.25 })
+                });
+                g.set_custom_matrix(&matrix).unwrap();
+            }
+        }
+        for pass in 0..4 {
+            for g in [&mut sample, &mut block] {
+                g.set_lfo_enabled(pass != 1);
+                if pass >= 2 {
+                    g.set_interp_mode(InterpMode::ThiranAllPass);
+                }
+                if pass == 3 {
+                    params.intensity = 0.0;
+                    g.set_params(&params);
+                    g.snap_gains();
+                }
+            }
+            let mut input: [f32; 197] = core::array::from_fn(|i| (i as f32 * 0.23).sin());
+            input[36] = f32::NAN;
+            input[60] = f32::MAX;
+            let mut actual = [[0.013; 9]; 198];
+            block.process_block(&input, &mut actual);
+            for (i, &x) in input.iter().enumerate() {
+                let mut expected = [0.013; 9];
+                sample.process_into_hoa(x, &mut expected);
+                assert_eq!(
+                    actual[i].map(f32::to_bits),
+                    expected.map(f32::to_bits),
+                    "{kind:?} pass {pass} frame {i}"
+                );
+            }
+            assert_eq!(actual[197], [0.013; 9]);
+        }
+    }
+}
+
+#[test]
+fn dense_stereo_fir_matches_channel_major_split_reduction() {
+    use sub_roomdsp_core::{HoaDecoder, HoaOrder, HrtfMode};
+    let mut dec = HoaDecoder::<9, 67>::new(HoaOrder::Order2, 48_000.0).unwrap();
+    for taps in [67, 1, 16] {
+        let fir: Vec<_> = (0..18 * taps).map(|k| (k as f32 * 0.17).cos()).collect();
+        dec.load_hrtf_fir(HrtfMode::MaskedMagLs, taps, &fir)
+            .unwrap();
+        let mut history = vec![vec![0.0; taps]; 9];
+        for i in 0..3 * taps {
+            let frame = core::array::from_fn(|c| ((i * 9 + c) as f32 * 0.21).sin());
+            let mut expected = [0.0; 2];
+            let cur = i % taps;
+            for (c, row) in history.iter_mut().enumerate() {
+                row[cur] = frame[c];
+                for (ear, sum) in expected.iter_mut().enumerate() {
+                    let start = (c * 2 + ear) * taps;
+                    let rev: Vec<_> = fir[start..start + taps].iter().rev().copied().collect();
+                    *sum += dot_product_scalar(&row[cur + 1..], &rev[..taps - cur - 1])
+                        + dot_product_scalar(&row[..=cur], &rev[taps - cur - 1..]);
+                }
+            }
+            let (l, r) = dec.decode_binaural(&frame);
+            assert_eq!([l, r].map(f32::to_bits), expected.map(f32::to_bits));
+        }
+    }
+}

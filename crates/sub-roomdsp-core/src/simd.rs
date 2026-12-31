@@ -14,7 +14,7 @@
 /// Cached x86 SIMD ISA level: 2=SSE2, 3=AVX2, 4=AVX-512F.
 #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
 #[inline]
-fn x86_isa_level() -> u8 {
+pub(crate) fn x86_isa_level() -> u8 {
     #[cfg(feature = "std")]
     {
         use core::sync::atomic::{AtomicU8, Ordering};
@@ -68,11 +68,11 @@ pub fn dot_product(a: &[f32], b: &[f32]) -> f32 {
     #[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))]
     {
         // SAFETY: `target_feature = "neon"` is enabled at compile time.
-        return unsafe { neon::dot_product_neon(a, b) };
+        unsafe { neon::dot_product_neon(a, b) }
     }
     #[cfg(all(feature = "simd", target_arch = "wasm32", target_feature = "simd128"))]
     {
-        return wasm::dot_product_simd128(a, b);
+        wasm::dot_product_simd128(a, b)
     }
     #[cfg(not(any(
         all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"),
@@ -99,11 +99,11 @@ pub fn dot_product_stereo(hist: &[f32], fir_l: &[f32], fir_r: &[f32]) -> (f32, f
     #[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))]
     {
         // SAFETY: `target_feature = "neon"` is enabled at compile time.
-        return unsafe { neon::dot_product_stereo_neon(hist, fir_l, fir_r) };
+        unsafe { neon::dot_product_stereo_neon(hist, fir_l, fir_r) }
     }
     #[cfg(all(feature = "simd", target_arch = "wasm32", target_feature = "simd128"))]
     {
-        return wasm::dot_product_stereo_simd128(hist, fir_l, fir_r);
+        wasm::dot_product_stereo_simd128(hist, fir_l, fir_r)
     }
     #[cfg(not(any(
         all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"),
@@ -139,12 +139,10 @@ pub fn axpy_in_place(dst: &mut [f32], weights: &[f32], scale: f32) {
     {
         // SAFETY: `target_feature = "neon"` is enabled at compile time.
         unsafe { neon::axpy_neon(dst, weights, scale) };
-        return;
     }
     #[cfg(all(feature = "simd", target_arch = "wasm32", target_feature = "simd128"))]
     {
         wasm::axpy_simd128(dst, weights, scale);
-        return;
     }
     #[cfg(not(any(
         all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"),
@@ -933,6 +931,7 @@ mod x86 {
         }
     }
 
+    #[cfg(any(target_feature = "sse4.2", feature = "std"))]
     #[target_feature(enable = "sse4.2")]
     pub(super) unsafe fn crc32c_sse42(initial: u32, data: &[u8]) -> u32 {
         let mut crc = !initial;
@@ -1096,4 +1095,68 @@ mod wasm {
             i += 1;
         }
     }
+}
+
+// A lane is one HOA channel. Keep the two history segments and the order of
+// both reductions identical to the single-channel scalar convolution.
+#[inline(always)]
+fn convolve_channels<const CH: usize>(
+    hist: &[[f32; CH]],
+    left: &[[f32; CH]],
+    right: &[[f32; CH]],
+    split: usize,
+    channels: usize,
+) -> (f32, f32) {
+    let (new, old) = hist.split_at(split);
+    let (lo, ln) = left.split_at(old.len());
+    let (ro, rn) = right.split_at(old.len());
+    let mut l = [0.0; CH];
+    let mut r = [0.0; CH];
+    for (samples, ls, rs) in [(old, lo, ro), (new, ln, rn)] {
+        let mut l_part = [0.0; CH];
+        let mut r_part = [0.0; CH];
+        for ((x, a), b) in samples.iter().zip(ls).zip(rs) {
+            for i in 0..CH {
+                l_part[i] += x[i] * a[i];
+                r_part[i] += x[i] * b[i];
+            }
+        }
+        for i in 0..CH {
+            l[i] += l_part[i];
+            r[i] += r_part[i];
+        }
+    }
+    let mut sum = (0.0, 0.0);
+    for i in 0..channels {
+        sum.0 += l[i];
+        sum.1 += r[i];
+    }
+    sum
+}
+
+pub(crate) fn convolve_stereo<const CH: usize>(
+    hist: &[[f32; CH]],
+    left: &[[f32; CH]],
+    right: &[[f32; CH]],
+    split: usize,
+    channels: usize,
+) -> (f32, f32) {
+    #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
+    {
+        #[target_feature(enable = "avx2")]
+        fn wide<const CH: usize>(
+            hist: &[[f32; CH]],
+            left: &[[f32; CH]],
+            right: &[[f32; CH]],
+            split: usize,
+            channels: usize,
+        ) -> (f32, f32) {
+            convolve_channels(hist, left, right, split, channels)
+        }
+        if CH >= 8 && x86_isa_level() >= 3 {
+            // SAFETY: cached feature detection checked AVX2.
+            return unsafe { wide(hist, left, right, split, channels) };
+        }
+    }
+    convolve_channels(hist, left, right, split, channels)
 }
