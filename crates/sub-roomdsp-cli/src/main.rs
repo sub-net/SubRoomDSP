@@ -5,9 +5,10 @@ use std::fs;
 use std::time::Instant;
 
 use sub_roomdsp_core::{
-    compute_rt60_edc, decode_srd1, encode_srd1, parse_srd1_header, CoupledGfdn, EarlyReflectionTap,
-    ErTapConfig, GfdnLineConfig, HoaDecoder, HoaOrder, HrtfMode, MatrixKind, ReverbSceneParams,
-    RoomPreset, DEFAULT_DELAYS_12_48K,
+    apply_room_preset, bake_masked_magls_fir, compute_rt60_edc, decode_srd1, encode_srd1,
+    parse_srd1_header, CoupledGfdn, EarlyReflectionTap, ErTapConfig, GfdnLineConfig, HoaDecoder,
+    HoaOrder, HrtfMode, MatrixKind, ReverbSceneParams, RoomPreset, DEFAULT_DELAYS_12_48K,
+    MAX_ENGINE_DELAY_BUF, MAX_HRTF_TAPS,
 };
 
 fn usage() -> ! {
@@ -17,21 +18,16 @@ fn usage() -> ! {
          sub-roomdsp verify <preset.srd1>\n  \
          sub-roomdsp render-ir [--synthetic | --preset <file>] --seconds <s> --output <out.wav>\n  \
          sub-roomdsp analyze <input.wav>\n  \
-         sub-roomdsp bake-magls --order <1|2|3> --taps <16..256> --output <out.srd1>\n  \
+         sub-roomdsp bake-magls --order <1|2|3> --taps <16..1024> --output <out.srd1>\n  \
          sub-roomdsp bake-arir --order <1|2|3> --frames <N> [--gpu] --output <out.f32>\n  \
-         sub-roomdsp bench"
+         sub-roomdsp bench [--json]"
     );
     std::process::exit(2);
 }
 
-fn synthetic_preset(order: HoaOrder, taps: usize, mode: HrtfMode) -> RoomPreset {
+fn magls_preset(order: HoaOrder, taps: usize, mode: HrtfMode) -> RoomPreset {
     let ch = order.channels();
-    let mut fir = vec![0.0f32; ch * 2 * taps];
-    for c in 0..ch {
-        let g = 1.0 / (ch as f32).sqrt();
-        fir[c * 2 * taps] = g;
-        fir[(c * 2 + 1) * taps + (c % taps)] = g * 0.9;
-    }
+    let fir = bake_masked_magls_fir(order, taps, 48_000.0, 1_500.0).expect("bake MagLS FIR");
     RoomPreset {
         hoa_order: order,
         matrix_kind: MatrixKind::HouseholderCoupled,
@@ -219,8 +215,12 @@ fn main() {
             if out.is_empty() {
                 usage();
             }
+            if !(16..=MAX_HRTF_TAPS).contains(&taps) || !taps.is_power_of_two() {
+                eprintln!("error: --taps must be a power of two in 16..={MAX_HRTF_TAPS}");
+                std::process::exit(2);
+            }
             let ord = HoaOrder::from_u8(order).expect("valid order");
-            let preset = synthetic_preset(ord, taps, HrtfMode::MaskedMagLs);
+            let preset = magls_preset(ord, taps, HrtfMode::MaskedMagLs);
             let encoded = encode_srd1(&preset).expect("encode SRD1");
             fs::write(&out, encoded).expect("write SRD1");
             println!("wrote {out}");
@@ -322,12 +322,13 @@ fn main() {
             if out.is_empty() {
                 usage();
             }
-            let sr = 48_000.0f32;
-            let mut gfdn = Box::new(CoupledGfdn::<12, 48_000>::new());
+            let mut sr = 48_000.0f32;
+            let mut gfdn = Box::new(CoupledGfdn::<12, MAX_ENGINE_DELAY_BUF>::new());
             gfdn.configure(sr, &DEFAULT_DELAYS_12_48K, MatrixKind::HouseholderCoupled)
                 .unwrap();
-            let mut dec = Box::new(HoaDecoder::<9, 256>::new(HoaOrder::Order2, sr).unwrap());
-            let mut scene = ReverbSceneParams {
+            let mut dec =
+                Box::new(HoaDecoder::<16, MAX_HRTF_TAPS>::new(HoaOrder::Order2, sr).unwrap());
+            let scene = ReverbSceneParams {
                 sky_openness: 0.1,
                 mfp_m: 12.0,
                 rt60_s: 1.5,
@@ -340,39 +341,23 @@ fn main() {
             if let Some(pp) = preset_path {
                 let bytes = fs::read(pp).expect("read preset");
                 let preset = decode_srd1(&bytes).expect("decode preset");
-                scene.er_count = preset.er_taps.len().min(32);
-                for (k, t) in preset.er_taps.iter().take(scene.er_count).enumerate() {
-                    scene.er_taps[k] = EarlyReflectionTap::from_wall(
-                        HoaOrder::Order2,
-                        t.dir_xyz,
-                        t.dist_m,
-                        t.abs_mid,
-                        t.abs_high,
-                        preset.speed_of_sound_mps,
-                    );
-                }
-                if let Some(ref g) = preset.gfdn {
-                    scene.abs_low = g.abs_bands[0];
-                    scene.abs_mid = g.abs_bands[1];
-                    scene.abs_high = g.abs_bands[2];
-                    scene.coupling = g.coupling;
-                    scene.rt60_s = g.group_rt60_s[0];
-                }
-                dec.set_acoustics(preset.speed_of_sound_mps, preset.head_radius_m);
+                sr = preset.ref_sample_rate as f32;
+                apply_room_preset(&mut gfdn, &mut dec, &preset, sr).expect("apply preset");
+            } else {
+                gfdn.set_params(&scene);
             }
-            gfdn.set_params(&scene);
             gfdn.snap_gains();
             let frames = (sr * seconds.clamp(0.1, 10.0)) as usize;
             let mut left = vec![0.0f32; frames];
             let mut right = vec![0.0f32; frames];
             for idx in 0..frames {
-                let mut hoa = [0.0f32; 9];
+                let mut hoa = [0.0f32; 16];
                 gfdn.process_into_hoa(if idx == 0 { 1.0 } else { 0.0 }, &mut hoa);
                 let (l, r) = dec.decode_binaural(&hoa);
                 left[idx] = l;
                 right[idx] = r;
             }
-            write_stereo_wav_f32(&out, 48_000, &left, &right).expect("write wav");
+            write_stereo_wav_f32(&out, sr as u32, &left, &right).expect("write wav");
             println!("rendered {frames} frames to {out}");
         }
         "analyze" => {
@@ -387,6 +372,7 @@ fn main() {
             );
         }
         "bench" => {
+            let json = args.iter().any(|a| a == "--json");
             let sr = 48_000.0f32;
             let blocks = 400usize;
             let block_len = 256usize;
@@ -428,9 +414,15 @@ fn main() {
             let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
             let ms_per_block = elapsed_ms / (blocks as f64);
             let rt_x = 5.3333 / ms_per_block.max(1e-6);
-            println!(
-                "gfdn12+6er+hoa2_analytical: {ms_per_block:.4} ms/256-sample block ({rt_x:.1}x real-time, sink={sink:.4})"
-            );
+            if json {
+                println!(
+                    "{{\"metric\":\"gfdn12+6er+hoa2_analytical\",\"ms_per_block\":{ms_per_block:.6},\"realtime_x\":{rt_x:.3},\"sink\":{sink:.4}}}"
+                );
+            } else {
+                println!(
+                    "gfdn12+6er+hoa2_analytical: {ms_per_block:.4} ms/256-sample block ({rt_x:.1}x real-time, sink={sink:.4})"
+                );
+            }
         }
         _ => usage(),
     }

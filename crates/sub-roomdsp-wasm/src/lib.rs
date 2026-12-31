@@ -6,8 +6,9 @@ use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::{String, ToString};
 use sub_roomdsp_core::{
-    compute_rt60_edc, decode_srd1, hoa_weights_slice, rescale_coprime_delays, CoupledGfdn,
-    EarlyReflectionTap, HoaDecoder, HoaOrder, MatrixKind, ReverbSceneParams, DEFAULT_DELAYS_12_48K,
+    apply_room_preset, compute_rt60_edc, decode_srd1, hoa_weights_slice, rescale_coprime_delays,
+    CoupledGfdn, HoaDecoder, HoaOrder, MatrixKind, DEFAULT_DELAYS_12_48K, MAX_ENGINE_DELAY_BUF,
+    MAX_HRTF_TAPS,
 };
 use wasm_bindgen::prelude::*;
 
@@ -16,8 +17,8 @@ use wasm_bindgen::prelude::*;
 pub struct RoomEngine {
     order: HoaOrder,
     sample_rate_hz: f32,
-    gfdn: Box<CoupledGfdn<12, 48_000>>,
-    decoder: Box<HoaDecoder<16, 256>>,
+    gfdn: Box<CoupledGfdn<12, MAX_ENGINE_DELAY_BUF>>,
+    decoder: Box<HoaDecoder<16, MAX_HRTF_TAPS>>,
 }
 
 #[wasm_bindgen]
@@ -28,12 +29,12 @@ impl RoomEngine {
         let mut delays = [0usize; 12];
         rescale_coprime_delays(&DEFAULT_DELAYS_12_48K, sample_rate_hz, &mut delays)
             .map_err(|e| JsValue::from_str(&e.to_string()))?;
-        let mut gfdn = Box::new(CoupledGfdn::<12, 48_000>::new());
+        let mut gfdn = Box::new(CoupledGfdn::<12, MAX_ENGINE_DELAY_BUF>::new());
         gfdn.set_hoa_order(order);
         gfdn.configure(sample_rate_hz, &delays, MatrixKind::HouseholderCoupled)
             .map_err(|e| JsValue::from_str(&e.to_string()))?;
         let decoder = Box::new(
-            HoaDecoder::<16, 256>::new(order, sample_rate_hz)
+            HoaDecoder::<16, MAX_HRTF_TAPS>::new(order, sample_rate_hz)
                 .map_err(|e| JsValue::from_str(&e.to_string()))?,
         );
         Ok(Self {
@@ -46,42 +47,14 @@ impl RoomEngine {
 
     pub fn load_srd1(&mut self, bytes: &[u8]) -> Result<(), JsValue> {
         let preset = decode_srd1(bytes).map_err(|e| JsValue::from_str(&e.to_string()))?;
+        apply_room_preset(
+            &mut self.gfdn,
+            &mut self.decoder,
+            &preset,
+            self.sample_rate_hz,
+        )
+        .map_err(|e| JsValue::from_str(&e.to_string()))?;
         self.order = preset.hoa_order;
-        self.gfdn.set_hoa_order(preset.hoa_order);
-        self.decoder
-            .set_acoustics(preset.speed_of_sound_mps, preset.head_radius_m);
-        self.decoder
-            .set_sample_rate(self.sample_rate_hz)
-            .map_err(|e| JsValue::from_str(&e.to_string()))?;
-        if let Some(ref g) = preset.gfdn {
-            let mut p = ReverbSceneParams {
-                abs_low: g.abs_bands[0],
-                abs_mid: g.abs_bands[1],
-                abs_high: g.abs_bands[2],
-                coupling: g.coupling,
-                rt60_s: g.group_rt60_s.first().copied().unwrap_or(1.0),
-                sky_openness: 0.1,
-                mfp_m: 12.0,
-                ..ReverbSceneParams::default()
-            };
-            p.er_count = preset.er_taps.len().min(32);
-            for (i, tap) in preset.er_taps.iter().take(p.er_count).enumerate() {
-                p.er_taps[i] = EarlyReflectionTap::from_wall(
-                    preset.hoa_order,
-                    tap.dir_xyz,
-                    tap.dist_m,
-                    tap.abs_mid,
-                    tap.abs_high,
-                    preset.speed_of_sound_mps,
-                );
-            }
-            self.gfdn.set_params(&p);
-        }
-        if let Some(ref fir) = preset.hrtf_sh_fir {
-            self.decoder
-                .load_hrtf_fir(preset.hrtf_mode, preset.hrtf_taps, fir)
-                .map_err(|e| JsValue::from_str(&e.to_string()))?;
-        }
         Ok(())
     }
 

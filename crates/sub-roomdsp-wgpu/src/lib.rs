@@ -8,7 +8,9 @@
 #[cfg(not(target_arch = "wasm32"))]
 use bytemuck::{Pod, Zeroable};
 #[cfg(not(target_arch = "wasm32"))]
-use sub_roomdsp_core::{HoaOrder, ImageSourceTap};
+use sub_roomdsp_core::{
+    HoaOrder, ImageSourceTap, DEFAULT_SPEED_OF_SOUND_MPS, MAX_SAMPLE_RATE_HZ, MIN_SAMPLE_RATE_HZ,
+};
 #[cfg(not(target_arch = "wasm32"))]
 use wgpu::util::DeviceExt;
 
@@ -177,9 +179,38 @@ pub fn bake_arir_gpu(
     if frame_count == 0 || sources.is_empty() {
         return Err(WgpuError::InvalidInput);
     }
+    if !sample_rate_hz.is_finite()
+        || !(MIN_SAMPLE_RATE_HZ..=MAX_SAMPLE_RATE_HZ).contains(&sample_rate_hz)
+    {
+        return Err(WgpuError::InvalidInput);
+    }
+    let c_mps = if speed_of_sound_mps.is_finite() && speed_of_sound_mps > 100.0 {
+        speed_of_sound_mps
+    } else {
+        DEFAULT_SPEED_OF_SOUND_MPS
+    };
+    for tap in sources {
+        if !tap.dist_m.is_finite()
+            || tap.dist_m < 0.0
+            || !tap.reflection_gain.is_finite()
+            || tap.amb_dir.iter().any(|v| !v.is_finite())
+        {
+            return Err(WgpuError::InvalidInput);
+        }
+    }
     let ch = order.channels();
     let out_elems = ch.checked_mul(frame_count).ok_or(WgpuError::InvalidInput)?;
+    if frame_count > u32::MAX as usize || sources.len() > u32::MAX as usize {
+        return Err(WgpuError::InvalidInput);
+    }
     let out_bytes = (out_elems * core::mem::size_of::<f32>()) as u64;
+    let limits = ctx.device.limits();
+    if out_bytes > u64::from(limits.max_storage_buffer_binding_size)
+        || out_bytes > limits.max_buffer_size
+        || (out_elems as u32).div_ceil(64) > limits.max_compute_workgroups_per_dimension
+    {
+        return Err(WgpuError::InvalidInput);
+    }
     ws.ensure_output(&ctx.device, out_bytes);
 
     let params = ArirParams {
@@ -188,7 +219,7 @@ pub fn bake_arir_gpu(
         frame_count: frame_count as u32,
         source_count: sources.len() as u32,
         sample_rate_hz,
-        speed_of_sound_mps,
+        speed_of_sound_mps: c_mps,
         _pad0: 0,
         _pad1: 0,
     };

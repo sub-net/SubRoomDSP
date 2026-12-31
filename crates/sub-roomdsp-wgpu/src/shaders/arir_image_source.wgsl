@@ -75,8 +75,16 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
         if (w != 0.0) {
             let len_sq = src.dir_x * src.dir_x + src.dir_y * src.dir_y + src.dir_z * src.dir_z;
-            let inv = inverseSqrt(max(len_sq, 1e-12));
-            acc = acc + w * eval_sn3d(src.dir_x * inv, src.dir_y * inv, src.dir_z * inv, ch);
+            var nx = 1.0;
+            var ny = 0.0;
+            var nz = 0.0;
+            if (len_sq > 1e-12) {
+                let inv = inverseSqrt(len_sq);
+                nx = src.dir_x * inv;
+                ny = src.dir_y * inv;
+                nz = src.dir_z * inv;
+            }
+            acc = acc + w * eval_sn3d(nx, ny, nz, ch);
         }
     }
     out_arir[flat] = acc;

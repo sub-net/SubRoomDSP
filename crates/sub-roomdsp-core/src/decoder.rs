@@ -1,7 +1,12 @@
 //! Zero-allocation HOA1–HOA3 decoders:
-//! - Analytical super-cardioid + Woodworth spherical-head ITD (`< 1 KiB` state)
+//! - Analytical super-cardioid + Woodworth spherical-head ITD (ring sized for `768 kHz`)
 //! - Pre-optimized Masked-MagLS / MagLS / iMagLS SH-domain FIR convolution
 //! - Configurable `C_hoa × M_spk` VBAP speaker matrix
+
+#[cfg(feature = "alloc")]
+use alloc::vec;
+#[cfg(feature = "alloc")]
+use alloc::vec::Vec;
 
 use crate::hoa::{HoaOrder, SpeakerLayout};
 use crate::simd::dot_product;
@@ -10,7 +15,8 @@ use crate::{
     MAX_SAMPLE_RATE_HZ, MAX_SPEAKERS, MIN_SAMPLE_RATE_HZ,
 };
 
-const ITD_RING_LEN: usize = 64;
+/// Power-of-two ITD history that covers Woodworth delays up to `768 kHz`.
+const ITD_RING_LEN: usize = 2048;
 
 /// Head-Related Transfer Function (HRTF) decoding strategy.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -42,7 +48,7 @@ pub struct HoaDecoder<const CH: usize, const MAX_TAPS: usize> {
     speed_of_sound_mps: f32,
     head_radius_m: f32,
     hrtf_mode: HrtfMode,
-    // Analytical Woodworth binaural state (< 1 KiB total).
+    // Analytical Woodworth binaural state (ITD rings sized for 768 kHz).
     ring_l: [f32; ITD_RING_LEN],
     ring_r: [f32; ITD_RING_LEN],
     itd_cursor: usize,
@@ -64,9 +70,18 @@ pub struct HoaDecoder<const CH: usize, const MAX_TAPS: usize> {
     // against a doubled circular history ring `[write_pos..write_pos + taps]`.
     hrtf_taps: usize,
     hrtf_loaded: bool,
+    #[cfg(not(feature = "alloc"))]
     fir_l_rev: [[f32; MAX_TAPS]; CH],
+    #[cfg(not(feature = "alloc"))]
     fir_r_rev: [[f32; MAX_TAPS]; CH],
+    #[cfg(not(feature = "alloc"))]
     hist: [[f32; MAX_TAPS]; CH],
+    #[cfg(feature = "alloc")]
+    fir_l_rev: Vec<f32>,
+    #[cfg(feature = "alloc")]
+    fir_r_rev: Vec<f32>,
+    #[cfg(feature = "alloc")]
+    hist: Vec<f32>,
     hist_cursor: usize,
     // Configurable VBAP matrix stored row-major [ch * spk_count + s].
     spk_count: usize,
@@ -91,7 +106,7 @@ impl<const CH: usize, const MAX_TAPS: usize> HoaDecoder<CH, MAX_TAPS> {
             true,
             &mut vbap_matrix,
         );
-        let center_delay = 20.0 * (sample_rate_hz / 48_000.0);
+        let center_delay = Self::base_itd_delay(sample_rate_hz);
         let mut dec = Self {
             order,
             sample_rate: sample_rate_hz,
@@ -105,8 +120,8 @@ impl<const CH: usize, const MAX_TAPS: usize> HoaDecoder<CH, MAX_TAPS> {
             wy_cross: 0.0,
             wx_cross: 0.0,
             wz_cross: 0.0,
-            cur_delay_l: center_delay.clamp(2.0, (ITD_RING_LEN - 4) as f32),
-            cur_delay_r: center_delay.clamp(2.0, (ITD_RING_LEN - 4) as f32),
+            cur_delay_l: center_delay,
+            cur_delay_r: center_delay,
             shadow_lp_l: 0.0,
             shadow_lp_r: 0.0,
             elev_lp_l: 0.0,
@@ -117,15 +132,79 @@ impl<const CH: usize, const MAX_TAPS: usize> HoaDecoder<CH, MAX_TAPS> {
             elev_alpha: 0.50,
             hrtf_taps: 0,
             hrtf_loaded: false,
+            #[cfg(not(feature = "alloc"))]
             fir_l_rev: [[0.0; MAX_TAPS]; CH],
+            #[cfg(not(feature = "alloc"))]
             fir_r_rev: [[0.0; MAX_TAPS]; CH],
+            #[cfg(not(feature = "alloc"))]
             hist: [[0.0; MAX_TAPS]; CH],
+            #[cfg(feature = "alloc")]
+            fir_l_rev: vec![0.0; CH * MAX_TAPS],
+            #[cfg(feature = "alloc")]
+            fir_r_rev: vec![0.0; CH * MAX_TAPS],
+            #[cfg(feature = "alloc")]
+            hist: vec![0.0; CH * MAX_TAPS],
             hist_cursor: 0,
             spk_count: 2,
             vbap_matrix,
         };
         dec.update_filter_coeffs();
         Ok(dec)
+    }
+
+    #[inline]
+    fn base_itd_delay(sample_rate_hz: f32) -> f32 {
+        let scaled = 20.0 * (sample_rate_hz / 48_000.0);
+        let max_d = (ITD_RING_LEN - 4) as f32;
+        scaled.clamp(2.0, max_d)
+    }
+
+    #[inline]
+    fn fir_l_row(&self, c: usize) -> &[f32] {
+        #[cfg(not(feature = "alloc"))]
+        {
+            &self.fir_l_rev[c]
+        }
+        #[cfg(feature = "alloc")]
+        {
+            &self.fir_l_rev[c * MAX_TAPS..(c + 1) * MAX_TAPS]
+        }
+    }
+
+    #[inline]
+    fn fir_r_row(&self, c: usize) -> &[f32] {
+        #[cfg(not(feature = "alloc"))]
+        {
+            &self.fir_r_rev[c]
+        }
+        #[cfg(feature = "alloc")]
+        {
+            &self.fir_r_rev[c * MAX_TAPS..(c + 1) * MAX_TAPS]
+        }
+    }
+
+    #[inline]
+    fn hist_row(&self, c: usize) -> &[f32] {
+        #[cfg(not(feature = "alloc"))]
+        {
+            &self.hist[c]
+        }
+        #[cfg(feature = "alloc")]
+        {
+            &self.hist[c * MAX_TAPS..(c + 1) * MAX_TAPS]
+        }
+    }
+
+    #[inline]
+    fn hist_row_mut(&mut self, c: usize) -> &mut [f32] {
+        #[cfg(not(feature = "alloc"))]
+        {
+            &mut self.hist[c]
+        }
+        #[cfg(feature = "alloc")]
+        {
+            &mut self.hist[c * MAX_TAPS..(c + 1) * MAX_TAPS]
+        }
     }
 
     fn update_filter_coeffs(&mut self) {
@@ -149,6 +228,42 @@ impl<const CH: usize, const MAX_TAPS: usize> HoaDecoder<CH, MAX_TAPS> {
         }
         self.hrtf_mode = mode;
         Ok(())
+    }
+
+    /// Drop loaded FIR coefficients and return to analytical Woodworth decoding.
+    pub fn clear_hrtf(&mut self) {
+        self.hrtf_loaded = false;
+        self.hrtf_taps = 0;
+        self.hrtf_mode = HrtfMode::AnalyticalWoodworth;
+        #[cfg(not(feature = "alloc"))]
+        {
+            for row in &mut self.fir_l_rev {
+                row.fill(0.0);
+            }
+            for row in &mut self.fir_r_rev {
+                row.fill(0.0);
+            }
+            for row in &mut self.hist {
+                row.fill(0.0);
+            }
+        }
+        #[cfg(feature = "alloc")]
+        {
+            self.fir_l_rev.fill(0.0);
+            self.fir_r_rev.fill(0.0);
+            self.hist.fill(0.0);
+        }
+        self.hist_cursor = 0;
+    }
+
+    /// Return the active Ambisonics order.
+    pub fn order(&self) -> HoaOrder {
+        self.order
+    }
+
+    /// Return whether SH-domain FIR coefficients are loaded.
+    pub fn hrtf_loaded(&self) -> bool {
+        self.hrtf_loaded
     }
 
     /// Load planar SH-domain HRTF FIR coefficients (`[ch][ear][taps]`, ear 0=L, 1=R).
@@ -175,10 +290,18 @@ impl<const CH: usize, const MAX_TAPS: usize> HoaDecoder<CH, MAX_TAPS> {
             let base_l = (c * 2) * taps;
             let base_r = (c * 2 + 1) * taps;
             for k in 0..taps {
-                self.fir_l_rev[c][taps - 1 - k] = planar_ch_ear_taps[base_l + k];
-                self.fir_r_rev[c][taps - 1 - k] = planar_ch_ear_taps[base_r + k];
+                #[cfg(not(feature = "alloc"))]
+                {
+                    self.fir_l_rev[c][taps - 1 - k] = planar_ch_ear_taps[base_l + k];
+                    self.fir_r_rev[c][taps - 1 - k] = planar_ch_ear_taps[base_r + k];
+                }
+                #[cfg(feature = "alloc")]
+                {
+                    self.fir_l_rev[c * MAX_TAPS + (taps - 1 - k)] = planar_ch_ear_taps[base_l + k];
+                    self.fir_r_rev[c * MAX_TAPS + (taps - 1 - k)] = planar_ch_ear_taps[base_r + k];
+                }
             }
-            self.hist[c].fill(0.0);
+            self.hist_row_mut(c).fill(0.0);
         }
         self.hist_cursor = 0;
         self.hrtf_taps = taps;
@@ -223,8 +346,15 @@ impl<const CH: usize, const MAX_TAPS: usize> HoaDecoder<CH, MAX_TAPS> {
         self.shadow_lp_r = 0.0;
         self.elev_lp_l = 0.0;
         self.elev_lp_r = 0.0;
-        for row in &mut self.hist {
-            row.fill(0.0);
+        #[cfg(not(feature = "alloc"))]
+        {
+            for row in &mut self.hist {
+                row.fill(0.0);
+            }
+        }
+        #[cfg(feature = "alloc")]
+        {
+            self.hist.fill(0.0);
         }
         self.hist_cursor = 0;
     }
@@ -237,7 +367,7 @@ impl<const CH: usize, const MAX_TAPS: usize> HoaDecoder<CH, MAX_TAPS> {
         self.sample_rate = sr;
         let _ = rescale_alpha(0.01, sr);
         self.update_filter_coeffs();
-        let center_delay = (20.0 * (sr / 48_000.0)).clamp(2.0, (ITD_RING_LEN - 4) as f32);
+        let center_delay = Self::base_itd_delay(sr);
         self.cur_delay_l = center_delay;
         self.cur_delay_r = center_delay;
         Ok(())
@@ -300,9 +430,10 @@ impl<const CH: usize, const MAX_TAPS: usize> HoaDecoder<CH, MAX_TAPS> {
         let elevation = (self.wz_cross * inv_e).clamp(-1.0, 1.0);
 
         let itd_taps = self.woodworth_itd_s(sin_lat) * self.sample_rate;
-        let base_delay = (20.0 * (self.sample_rate / 48_000.0)).clamp(10.0, 42.0);
-        let target_dl = (base_delay + 0.5 * itd_taps).clamp(2.0, (ITD_RING_LEN - 4) as f32);
-        let target_dr = (base_delay - 0.5 * itd_taps).clamp(2.0, (ITD_RING_LEN - 4) as f32);
+        let base_delay = Self::base_itd_delay(self.sample_rate);
+        let max_d = (ITD_RING_LEN - 4) as f32;
+        let target_dl = (base_delay + 0.5 * itd_taps).clamp(2.0, max_d);
+        let target_dr = (base_delay - 0.5 * itd_taps).clamp(2.0, max_d);
         self.cur_delay_l += (target_dl - self.cur_delay_l) * self.delay_slew;
         self.cur_delay_r += (target_dr - self.cur_delay_r) * self.delay_slew;
 
@@ -342,25 +473,25 @@ impl<const CH: usize, const MAX_TAPS: usize> HoaDecoder<CH, MAX_TAPS> {
         let cur = self.hist_cursor;
         let mut out_l = 0.0f32;
         let mut out_r = 0.0f32;
-        for c in 0..ch {
-            let x = finite(hoa[c]);
+        for (c, &sample) in hoa.iter().enumerate().take(ch) {
+            let x = finite(sample);
             // Oldest sample sits at `cur + 1`, newest sample sits at `cur + taps`.
             // Contiguous slice `[0..taps]` when `cur == taps - 1`, else split into two
             // reversed-tap-aligned segments so SIMD matches scalar lag order bit-for-bit.
-            self.hist[c][cur] = x;
+            self.hist_row_mut(c)[cur] = x;
             let tail_len = taps - 1 - cur;
             let (l_part, r_part) = if tail_len == 0 {
                 (
-                    dot_product(&self.hist[c][..taps], &self.fir_l_rev[c][..taps]),
-                    dot_product(&self.hist[c][..taps], &self.fir_r_rev[c][..taps]),
+                    dot_product(&self.hist_row(c)[..taps], &self.fir_l_row(c)[..taps]),
+                    dot_product(&self.hist_row(c)[..taps], &self.fir_r_row(c)[..taps]),
                 )
             } else {
-                let oldest = &self.hist[c][cur + 1..taps];
-                let newest = &self.hist[c][..cur + 1];
-                let fl_old = &self.fir_l_rev[c][..tail_len];
-                let fl_new = &self.fir_l_rev[c][tail_len..taps];
-                let fr_old = &self.fir_r_rev[c][..tail_len];
-                let fr_new = &self.fir_r_rev[c][tail_len..taps];
+                let oldest = &self.hist_row(c)[cur + 1..taps];
+                let newest = &self.hist_row(c)[..cur + 1];
+                let fl_old = &self.fir_l_row(c)[..tail_len];
+                let fl_new = &self.fir_l_row(c)[tail_len..taps];
+                let fr_old = &self.fir_r_row(c)[..tail_len];
+                let fr_new = &self.fir_r_row(c)[tail_len..taps];
                 (
                     dot_product(oldest, fl_old) + dot_product(newest, fl_new),
                     dot_product(oldest, fr_old) + dot_product(newest, fr_new),

@@ -96,4 +96,57 @@ fn gpu_arir_matches_cpu_when_adapter_present() {
     for (i, (&c, &g)) in cpu.iter().zip(&gpu).enumerate() {
         assert!((c - g).abs() < 1e-4, "mismatch at {i}: cpu={c} gpu={g}");
     }
+
+    let frac_sources = [
+        ImageSourceTap {
+            dist_m: 3.50,
+            amb_dir: [0.0, 0.0, 0.0],
+            reflection_gain: 0.6,
+        },
+        ImageSourceTap {
+            dist_m: 1.11,
+            amb_dir: [0.2, -0.4, 0.8],
+            reflection_gain: 0.3,
+        },
+    ];
+    let mut cpu_f = vec![0.0f32; HoaOrder::Order2.channels() * frames];
+    bake_arir_sh(
+        HoaOrder::Order2,
+        48_000.0,
+        343.0,
+        &frac_sources,
+        frames,
+        &mut cpu_f,
+    )
+    .unwrap();
+    let gpu_f = sub_roomdsp_wgpu::bake_arir_gpu(
+        &ctx,
+        &mut ws,
+        HoaOrder::Order2,
+        48_000.0,
+        343.0,
+        &frac_sources,
+        frames,
+    )
+    .unwrap();
+    for (i, (&c, &g)) in cpu_f.iter().zip(&gpu_f).enumerate() {
+        assert!(
+            (c - g).abs() < 1e-4,
+            "frac/zero-dir mismatch at {i}: cpu={c} gpu={g}"
+        );
+    }
+
+    assert_eq!(
+        sub_roomdsp_wgpu::bake_arir_gpu(
+            &ctx,
+            &mut ws,
+            HoaOrder::Order2,
+            f32::NAN,
+            343.0,
+            &frac_sources,
+            frames,
+        )
+        .unwrap_err(),
+        sub_roomdsp_wgpu::WgpuError::InvalidInput
+    );
 }

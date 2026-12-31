@@ -1,13 +1,14 @@
 //! Panic-safe C99 FFI bindings for `SubRoomDSP`.
 
-use std::ffi::{c_char, c_int, CString};
+use std::ffi::{c_char, c_int, CStr};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::ptr;
 use std::slice;
 
 use sub_roomdsp_core::{
-    decode_srd1, rescale_coprime_delays, CoupledGfdn, EarlyReflectionTap, HoaDecoder, HoaOrder,
-    MatrixKind, ReverbSceneParams, RoomError, DEFAULT_DELAYS_12_48K,
+    apply_room_preset, decode_srd1, rescale_coprime_delays, CoupledGfdn, HoaDecoder, HoaOrder,
+    MatrixKind, ReverbSceneParams, RoomError, DEFAULT_DELAYS_12_48K, MAX_ENGINE_DELAY_BUF,
+    MAX_HRTF_TAPS, MAX_SAMPLE_RATE_HZ, MAX_SPEAKERS, MIN_SAMPLE_RATE_HZ,
 };
 
 pub const SUB_ROOMDSP_OK: c_int = 0;
@@ -32,22 +33,22 @@ pub struct SubRoomDspParams {
 pub struct SubRoomDspHandle {
     order: HoaOrder,
     sample_rate_hz: f32,
-    gfdn: Box<CoupledGfdn<12, 48_000>>,
-    decoder: Box<HoaDecoder<16, 256>>,
+    gfdn: Box<CoupledGfdn<12, MAX_ENGINE_DELAY_BUF>>,
+    decoder: Box<HoaDecoder<16, MAX_HRTF_TAPS>>,
     last_code: c_int,
-    last_error: CString,
+    last_error: &'static CStr,
 }
 
 impl SubRoomDspHandle {
-    fn set_err(&mut self, code: c_int, msg: &str) -> c_int {
+    fn set_err(&mut self, code: c_int, msg: &'static CStr) -> c_int {
         self.last_code = code;
-        self.last_error = CString::new(msg).unwrap_or_else(|_| CString::new("error").unwrap());
+        self.last_error = msg;
         code
     }
 
     fn clear_err(&mut self) -> c_int {
         self.last_code = SUB_ROOMDSP_OK;
-        self.last_error = CString::new("").unwrap();
+        self.last_error = c"";
         SUB_ROOMDSP_OK
     }
 }
@@ -66,24 +67,74 @@ fn map_err(e: RoomError) -> c_int {
     }
 }
 
+fn err_cstr(e: RoomError) -> &'static CStr {
+    match e {
+        RoomError::InvalidMagic => c"invalid SRD1 magic bytes",
+        RoomError::UnsupportedVersion => c"unsupported SRD1 version",
+        RoomError::InvalidHeader => c"invalid SRD1 header field",
+        RoomError::HeaderCrcMismatch => c"SRD1 header CRC32C mismatch",
+        RoomError::PayloadCrcMismatch => c"SRD1 payload CRC32C mismatch",
+        RoomError::TruncatedInput => c"truncated SRD1 input",
+        RoomError::TrailingBytes => c"unexpected trailing bytes after SRD1 payload",
+        RoomError::PayloadTooLarge => c"SRD1 payload exceeds MAX_PAYLOAD_BYTES",
+        RoomError::InvalidOrder => c"invalid HOA order (expected 1..=3)",
+        RoomError::InvalidSampleRate => c"sample rate outside 8000..=768000 Hz",
+        RoomError::InvalidDelayConfig => c"invalid delay line configuration",
+        RoomError::InvalidMatrixKind => c"invalid feedback matrix kind",
+        RoomError::NonOrthogonalMatrix => c"custom feedback matrix is not orthogonal",
+        RoomError::UnstableFeedback => c"feedback gain or spectral radius >= 1.0",
+        RoomError::InvalidHrtfConfig => c"invalid HRTF filter configuration",
+        RoomError::InvalidSpeakerCount => c"invalid speaker count",
+        RoomError::InvalidErTapCount => c"invalid early reflection tap count",
+        RoomError::NonFiniteValue => c"non-finite floating-point value",
+        RoomError::InsufficientData => c"insufficient signal data for analysis",
+        RoomError::BufferTooSmall => c"caller buffer is too small",
+    }
+}
+
+fn aligned_f32(ptr: *const f32) -> bool {
+    (ptr as usize).is_multiple_of(core::mem::align_of::<f32>())
+}
+
+fn aligned_f32_mut(ptr: *mut f32) -> bool {
+    (ptr as usize).is_multiple_of(core::mem::align_of::<f32>())
+}
+
+fn ranges_overlap(a: *const f32, b: *const f32, frames: usize) -> bool {
+    if frames == 0 {
+        return false;
+    }
+    let bytes = frames.saturating_mul(core::mem::size_of::<f32>());
+    let a0 = a as usize;
+    let b0 = b as usize;
+    let a1 = a0.saturating_add(bytes);
+    let b1 = b0.saturating_add(bytes);
+    a0 < b1 && b0 < a1
+}
+
 #[no_mangle]
 pub extern "C" fn sub_roomdsp_create(sample_rate_hz: f32, hoa_order: u8) -> *mut SubRoomDspHandle {
     let res = catch_unwind(|| {
+        if !sample_rate_hz.is_finite()
+            || !(MIN_SAMPLE_RATE_HZ..=MAX_SAMPLE_RATE_HZ).contains(&sample_rate_hz)
+        {
+            return None;
+        }
         let order = HoaOrder::from_u8(hoa_order).ok()?;
         let mut delays = [0usize; 12];
         rescale_coprime_delays(&DEFAULT_DELAYS_12_48K, sample_rate_hz, &mut delays).ok()?;
-        let mut gfdn = Box::new(CoupledGfdn::<12, 48_000>::new());
+        let mut gfdn = Box::new(CoupledGfdn::<12, MAX_ENGINE_DELAY_BUF>::new());
         gfdn.set_hoa_order(order);
         gfdn.configure(sample_rate_hz, &delays, MatrixKind::HouseholderCoupled)
             .ok()?;
-        let decoder = Box::new(HoaDecoder::<16, 256>::new(order, sample_rate_hz).ok()?);
+        let decoder = Box::new(HoaDecoder::<16, MAX_HRTF_TAPS>::new(order, sample_rate_hz).ok()?);
         Some(Box::into_raw(Box::new(SubRoomDspHandle {
             order,
             sample_rate_hz,
             gfdn,
             decoder,
             last_code: SUB_ROOMDSP_OK,
-            last_error: CString::new("").unwrap(),
+            last_error: c"",
         })))
     });
     res.ok().flatten().unwrap_or(ptr::null_mut())
@@ -106,6 +157,7 @@ pub unsafe extern "C" fn sub_roomdsp_destroy(handle: *mut SubRoomDspHandle) {
 ///
 /// # Safety
 /// `handle` must be valid, and `data` must point to at least `len` readable bytes.
+/// A failed load leaves the previous engine state unchanged.
 #[no_mangle]
 pub unsafe extern "C" fn sub_roomdsp_load_srd1(
     handle: *mut SubRoomDspHandle,
@@ -119,51 +171,13 @@ pub unsafe extern "C" fn sub_roomdsp_load_srd1(
     match catch_unwind(AssertUnwindSafe(|| {
         let bytes = slice::from_raw_parts(data, len);
         let preset = decode_srd1(bytes)?;
+        apply_room_preset(&mut h.gfdn, &mut h.decoder, &preset, h.sample_rate_hz)?;
         h.order = preset.hoa_order;
-        h.gfdn.set_hoa_order(preset.hoa_order);
-        h.decoder
-            .set_acoustics(preset.speed_of_sound_mps, preset.head_radius_m);
-        h.decoder.set_sample_rate(h.sample_rate_hz)?;
-        if let Some(ref g) = preset.gfdn {
-            let mut p = ReverbSceneParams {
-                abs_low: g.abs_bands[0],
-                abs_mid: g.abs_bands[1],
-                abs_high: g.abs_bands[2],
-                coupling: g.coupling,
-                rt60_s: g.group_rt60_s.first().copied().unwrap_or(1.0),
-                sky_openness: 0.1,
-                mfp_m: 12.0,
-                ..ReverbSceneParams::default()
-            };
-            for (i, &rt) in g.group_rt60_s.iter().take(4).enumerate() {
-                p.group_rt60_s[i] = rt;
-            }
-            p.use_group_rt60 = g.group_rt60_s.len() > 1;
-            p.er_count = preset.er_taps.len().min(32);
-            for (i, tap) in preset.er_taps.iter().take(p.er_count).enumerate() {
-                p.er_taps[i] = EarlyReflectionTap::from_wall(
-                    preset.hoa_order,
-                    tap.dir_xyz,
-                    tap.dist_m,
-                    tap.abs_mid,
-                    tap.abs_high,
-                    preset.speed_of_sound_mps,
-                );
-            }
-            h.gfdn.set_params(&p);
-        }
-        if let Some(ref fir) = preset.hrtf_sh_fir {
-            h.decoder
-                .load_hrtf_fir(preset.hrtf_mode, preset.hrtf_taps, fir)?;
-        }
-        if let Some(ref vbap) = preset.vbap_matrix {
-            h.decoder.load_vbap_matrix(preset.speaker_count, vbap)?;
-        }
         Ok::<(), RoomError>(())
     })) {
         Ok(Ok(())) => h.clear_err(),
-        Ok(Err(e)) => h.set_err(map_err(e), &e.to_string()),
-        Err(_) => h.set_err(SUB_ROOMDSP_ERR_PANIC, "panic in sub_roomdsp_load_srd1"),
+        Ok(Err(e)) => h.set_err(map_err(e), err_cstr(e)),
+        Err(_) => h.set_err(SUB_ROOMDSP_ERR_PANIC, c"panic in sub_roomdsp_load_srd1"),
     }
 }
 
@@ -196,14 +210,15 @@ pub unsafe extern "C" fn sub_roomdsp_set_params(
         h.gfdn.set_params(&scene);
     })) {
         Ok(()) => h.clear_err(),
-        Err(_) => h.set_err(SUB_ROOMDSP_ERR_PANIC, "panic in sub_roomdsp_set_params"),
+        Err(_) => h.set_err(SUB_ROOMDSP_ERR_PANIC, c"panic in sub_roomdsp_set_params"),
     }
 }
 
 /// Process `frames` mono send samples into stereo binaural output buffers.
 ///
 /// # Safety
-/// `handle` must be valid and input/output slices must hold at least `frames` floats.
+/// `handle` must be valid. `send_mono`, `out_left`, and `out_right` must be
+/// 4-byte aligned, hold at least `frames` floats, and must not overlap.
 #[no_mangle]
 pub unsafe extern "C" fn sub_roomdsp_process_block(
     handle: *mut SubRoomDspHandle,
@@ -216,6 +231,15 @@ pub unsafe extern "C" fn sub_roomdsp_process_block(
         return SUB_ROOMDSP_ERR_NULL;
     }
     let h = &mut *handle;
+    if !aligned_f32(send_mono) || !aligned_f32_mut(out_left) || !aligned_f32_mut(out_right) {
+        return h.set_err(SUB_ROOMDSP_ERR_INVALID, c"unaligned f32 buffer");
+    }
+    if ranges_overlap(send_mono, out_left, frames)
+        || ranges_overlap(send_mono, out_right, frames)
+        || ranges_overlap(out_left, out_right, frames)
+    {
+        return h.set_err(SUB_ROOMDSP_ERR_INVALID, c"overlapping audio buffers");
+    }
     match catch_unwind(AssertUnwindSafe(|| {
         let input = slice::from_raw_parts(send_mono, frames);
         let left = slice::from_raw_parts_mut(out_left, frames);
@@ -229,14 +253,15 @@ pub unsafe extern "C" fn sub_roomdsp_process_block(
         }
     })) {
         Ok(()) => SUB_ROOMDSP_OK,
-        Err(_) => h.set_err(SUB_ROOMDSP_ERR_PANIC, "panic in sub_roomdsp_process_block"),
+        Err(_) => h.set_err(SUB_ROOMDSP_ERR_PANIC, c"panic in sub_roomdsp_process_block"),
     }
 }
 
 /// Decode one HOA frame into stereo binaural output samples.
 ///
 /// # Safety
-/// `handle` must be valid, `hoa_frame` must hold `hoa_channels` floats, and outputs must be writable.
+/// `handle` must be valid, `hoa_frame` must hold `hoa_channels` aligned floats,
+/// and `out_left`/`out_right` must be aligned writable floats that do not overlap.
 #[no_mangle]
 pub unsafe extern "C" fn sub_roomdsp_decode_hoa_binaural(
     handle: *mut SubRoomDspHandle,
@@ -250,7 +275,13 @@ pub unsafe extern "C" fn sub_roomdsp_decode_hoa_binaural(
     }
     let h = &mut *handle;
     if hoa_channels < h.order.channels() || hoa_channels > 16 {
-        return h.set_err(SUB_ROOMDSP_ERR_INVALID, "invalid hoa_channels");
+        return h.set_err(SUB_ROOMDSP_ERR_INVALID, c"invalid hoa_channels");
+    }
+    if !aligned_f32(hoa_frame) || !aligned_f32_mut(out_left) || !aligned_f32_mut(out_right) {
+        return h.set_err(SUB_ROOMDSP_ERR_INVALID, c"unaligned f32 buffer");
+    }
+    if ranges_overlap(out_left, out_right, 1) {
+        return h.set_err(SUB_ROOMDSP_ERR_INVALID, c"overlapping audio buffers");
     }
     match catch_unwind(AssertUnwindSafe(|| {
         let src = slice::from_raw_parts(hoa_frame, hoa_channels);
@@ -263,7 +294,7 @@ pub unsafe extern "C" fn sub_roomdsp_decode_hoa_binaural(
         Ok(()) => SUB_ROOMDSP_OK,
         Err(_) => h.set_err(
             SUB_ROOMDSP_ERR_PANIC,
-            "panic in sub_roomdsp_decode_hoa_binaural",
+            c"panic in sub_roomdsp_decode_hoa_binaural",
         ),
     }
 }
@@ -271,7 +302,8 @@ pub unsafe extern "C" fn sub_roomdsp_decode_hoa_binaural(
 /// Decode one HOA frame into `speaker_count` VBAP speaker outputs.
 ///
 /// # Safety
-/// `handle`, `hoa_frame`, and `out_speakers` must be valid for their given lengths.
+/// `handle`, `hoa_frame`, and `out_speakers` must be valid, aligned, and
+/// `speaker_count` must be in `1..=32` and at least the loaded speaker count.
 #[no_mangle]
 pub unsafe extern "C" fn sub_roomdsp_decode_hoa_vbap(
     handle: *const SubRoomDspHandle,
@@ -286,8 +318,13 @@ pub unsafe extern "C" fn sub_roomdsp_decode_hoa_vbap(
     let h = &*handle;
     if hoa_channels < h.order.channels()
         || hoa_channels > 16
+        || speaker_count == 0
+        || speaker_count > MAX_SPEAKERS
         || speaker_count < h.decoder.speaker_count()
     {
+        return SUB_ROOMDSP_ERR_INVALID;
+    }
+    if !aligned_f32(hoa_frame) || !aligned_f32_mut(out_speakers) {
         return SUB_ROOMDSP_ERR_INVALID;
     }
     match catch_unwind(AssertUnwindSafe(|| {
@@ -296,8 +333,12 @@ pub unsafe extern "C" fn sub_roomdsp_decode_hoa_vbap(
         frame[..hoa_channels].copy_from_slice(src);
         let mut spk = [0.0f32; 32];
         h.decoder.decode_vbap(&frame, &mut spk);
+        let n = h.decoder.speaker_count();
         let dst = slice::from_raw_parts_mut(out_speakers, speaker_count);
-        dst.copy_from_slice(&spk[..speaker_count]);
+        dst[..n].copy_from_slice(&spk[..n]);
+        for slot in dst.iter_mut().skip(n) {
+            *slot = 0.0;
+        }
     })) {
         Ok(()) => SUB_ROOMDSP_OK,
         Err(_) => SUB_ROOMDSP_ERR_PANIC,
@@ -326,4 +367,87 @@ pub unsafe extern "C" fn sub_roomdsp_error(handle: *const SubRoomDspHandle) -> *
         return c"null handle".as_ptr();
     }
     (*handle).last_error.as_ptr()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sub_roomdsp_core::{encode_srd1, HoaOrder, HrtfMode, MatrixKind, RoomPreset};
+
+    #[test]
+    fn create_accepts_192k_and_rejects_overlap() {
+        let h = sub_roomdsp_create(192_000.0, 2);
+        assert!(!h.is_null());
+        unsafe {
+            let mut send = [0.0f32; 8];
+            send[0] = 1.0;
+            let mut out = [0.0f32; 8];
+            let rc =
+                sub_roomdsp_process_block(h, send.as_ptr(), out.as_mut_ptr(), out.as_mut_ptr(), 8);
+            assert_eq!(rc, SUB_ROOMDSP_ERR_INVALID);
+            sub_roomdsp_destroy(h);
+        }
+    }
+
+    #[test]
+    fn vbap_rejects_speaker_count_above_32() {
+        let h = sub_roomdsp_create(48_000.0, 2);
+        assert!(!h.is_null());
+        unsafe {
+            let hoa = [0.0f32; 9];
+            let mut spk = [0.0f32; 64];
+            let rc = sub_roomdsp_decode_hoa_vbap(h, hoa.as_ptr(), 9, spk.as_mut_ptr(), 33);
+            assert_eq!(rc, SUB_ROOMDSP_ERR_INVALID);
+            sub_roomdsp_destroy(h);
+        }
+    }
+
+    #[test]
+    fn load_srd1_is_transactional_and_accepts_512_taps() {
+        let h = sub_roomdsp_create(48_000.0, 2);
+        assert!(!h.is_null());
+        let mut fir = vec![0.0f32; 9 * 2 * 512];
+        fir[0] = 1.0;
+        fir[512] = 1.0;
+        let preset = RoomPreset {
+            hoa_order: HoaOrder::Order2,
+            matrix_kind: MatrixKind::HouseholderCoupled,
+            ref_sample_rate: 48_000,
+            hrtf_mode: HrtfMode::MaskedMagLs,
+            hrtf_taps: 512,
+            hrtf_sh_fir: Some(fir),
+            speaker_count: 2,
+            vbap_matrix: Some(vec![0.25; 9 * 2]),
+            gfdn: Some(sub_roomdsp_core::GfdnLineConfig {
+                delays_samples: DEFAULT_DELAYS_12_48K.iter().map(|&d| d as u32).collect(),
+                group_ids: vec![0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1],
+                abs_bands: [0.2, 0.3, 0.4],
+                group_rt60_s: vec![1.2, 2.0],
+                coupling: 0.3,
+            }),
+            ..RoomPreset::default()
+        };
+        let bytes = encode_srd1(&preset).unwrap();
+        unsafe {
+            assert_eq!(
+                sub_roomdsp_load_srd1(h, bytes.as_ptr(), bytes.len()),
+                SUB_ROOMDSP_OK
+            );
+            let mut bad = bytes.clone();
+            bad[0] = b'X';
+            assert_eq!(
+                sub_roomdsp_load_srd1(h, bad.as_ptr(), bad.len()),
+                SUB_ROOMDSP_ERR_FORMAT
+            );
+            let mut hoa = [0.0f32; 9];
+            hoa[0] = 1.0;
+            let mut l = 0.0f32;
+            let mut r = 0.0f32;
+            assert_eq!(
+                sub_roomdsp_decode_hoa_binaural(h, hoa.as_ptr(), 9, &mut l, &mut r),
+                SUB_ROOMDSP_OK
+            );
+            sub_roomdsp_destroy(h);
+        }
+    }
 }

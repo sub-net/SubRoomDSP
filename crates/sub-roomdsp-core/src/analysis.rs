@@ -99,8 +99,9 @@ pub fn check_matrix_orthogonality(n: usize, mat: &[f32]) -> Result<f32, RoomErro
     Ok(max_err)
 }
 
-/// Conservative upper bound on the spectral radius of `U * diag(g)` using induced 2-norm bound
-/// `rho(U * diag(g)) <= ||U||_2 * max_i |g_i|`, plus power iteration refinement for `||U||_2`.
+/// Conservative upper bound on the spectral radius of `U * diag(g)` using the induced 2-norm
+/// `rho(U * diag(g)) <= ||U||_2 * max_i |g_i|`. The 2-norm of a near-orthogonal `U` is bounded
+/// from the orthogonality residual; this function does not run power iteration.
 pub fn estimate_spectral_radius(n: usize, mat: &[f32], gains: &[f32]) -> Result<f32, RoomError> {
     if n == 0 || mat.len() < n * n || gains.len() < n {
         return Err(RoomError::BufferTooSmall);
@@ -148,7 +149,11 @@ pub fn bake_arir_sh(
     out_planar[..ch * frame_count].fill(0.0);
     let mut sh = [0.0f32; 16];
     for tap in sources {
-        if !tap.dist_m.is_finite() || !tap.reflection_gain.is_finite() || tap.dist_m < 0.0 {
+        if !tap.dist_m.is_finite()
+            || !tap.reflection_gain.is_finite()
+            || tap.dist_m < 0.0
+            || tap.amb_dir.iter().any(|v| !v.is_finite())
+        {
             return Err(RoomError::NonFiniteValue);
         }
         let delay_f = (tap.dist_m / c_mps) * sample_rate_hz;

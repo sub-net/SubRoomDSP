@@ -1,11 +1,17 @@
 //! Zero-allocation coupled N-group GFDN reverberator, SDN scattering junction,
 //! and 1st-order directional early reflections into a shared HOA bus.
 
+#[cfg(feature = "alloc")]
+use alloc::vec;
+#[cfg(feature = "alloc")]
+use alloc::vec::Vec;
+
 use crate::hoa::{hoa_weights, HoaOrder};
 use crate::simd::{axpy_in_place, fwht_in_place};
 use crate::{
-    finite, rescale_alpha, RoomError, DEFAULT_SPEED_OF_SOUND_MPS, MAX_DELAY_LINES,
-    MAX_DELAY_SAMPLES, MAX_GROUPS, MAX_SAMPLE_RATE_HZ, MIN_SAMPLE_RATE_HZ, REF_SAMPLE_RATE_HZ,
+    finite, min_gfdn_delay_samples, rescale_alpha, RoomError, DEFAULT_SPEED_OF_SOUND_MPS,
+    LFO_MODULATION_S, MAX_DELAY_LINES, MAX_DELAY_SAMPLES, MAX_GROUPS, MAX_SAMPLE_RATE_HZ,
+    MIN_SAMPLE_RATE_HZ, REF_SAMPLE_RATE_HZ,
 };
 
 /// Default 12 mutually co-prime delay lengths at `48 kHz` (`19.0..=53.0 ms`).
@@ -175,10 +181,10 @@ const fn gcd_usize(mut a: usize, mut b: usize) -> usize {
     a
 }
 
-/// Return true if all delay lengths are `>= 2` and pairwise co-prime.
+/// Return true if all delay lengths are `>= 4` and pairwise co-prime.
 pub fn is_coprime_set(delays: &[usize]) -> bool {
     for (i, &a) in delays.iter().enumerate() {
-        if a < 2 {
+        if a < 4 {
             return false;
         }
         for &b in &delays[i + 1..] {
@@ -206,7 +212,8 @@ pub fn rescale_coprime_delays(
     }
     let scale = sample_rate_hz / REF_SAMPLE_RATE_HZ;
     for (i, &d_ref) in delays_48k.iter().enumerate() {
-        let mut cand = (libm::roundf((d_ref as f32) * scale) as usize).max(3);
+        let mut cand = (libm::roundf((d_ref as f32) * scale) as usize)
+            .max(min_gfdn_delay_samples(sample_rate_hz));
         if cand.is_multiple_of(2) {
             cand += 1;
         }
@@ -232,7 +239,10 @@ pub struct CoupledGfdn<const N: usize, const MAX_BUF: usize> {
     interp_mode: InterpMode,
     group_count: usize,
     group_ids: [u8; N],
+    #[cfg(not(feature = "alloc"))]
     delay_mem: [f32; MAX_BUF],
+    #[cfg(feature = "alloc")]
+    delay_mem: Vec<f32>,
     offsets: [usize; N],
     lengths: [usize; N],
     delays: [usize; N],
@@ -296,7 +306,10 @@ impl<const N: usize, const MAX_BUF: usize> CoupledGfdn<N, MAX_BUF> {
             interp_mode: InterpMode::Linear,
             group_count: if N >= 8 { 2 } else { 1 },
             group_ids,
+            #[cfg(not(feature = "alloc"))]
             delay_mem: [0.0; MAX_BUF],
+            #[cfg(feature = "alloc")]
+            delay_mem: vec![0.0; MAX_BUF],
             offsets: [0; N],
             lengths: [0; N],
             delays: [0; N],
@@ -401,14 +414,17 @@ impl<const N: usize, const MAX_BUF: usize> CoupledGfdn<N, MAX_BUF> {
                 return Err(RoomError::InvalidDelayConfig);
             }
         }
-        let mod_samples = 0.000_29 * sample_rate_hz;
+        let mod_samples = LFO_MODULATION_S * sample_rate_hz;
         let mod_pad = (libm::ceilf(mod_samples) as usize) + 2;
+        let min_delay = min_gfdn_delay_samples(sample_rate_hz);
         let mut cursor = 0usize;
         for i in 0..N {
             let d = delays[i];
-            if !(2..MAX_DELAY_SAMPLES).contains(&d) {
+            if d < min_delay || d >= MAX_DELAY_SAMPLES {
                 return Err(RoomError::InvalidDelayConfig);
             }
+            // Always reserve LFO headroom so enabling modulation later cannot
+            // form a negative tap or wrap past the nominal delay.
             let extra = if Self::is_modulated_line(i) {
                 mod_pad
             } else {
@@ -603,9 +619,7 @@ impl<const N: usize, const MAX_BUF: usize> CoupledGfdn<N, MAX_BUF> {
         self.cur_slap_boost += (self.gains.slap_boost - self.cur_slap_boost) * self.slew;
 
         let intensity = self.target.intensity;
-        if intensity <= 0.000_1 && self.cur_wet < 1e-4 {
-            return;
-        }
+        let muted = intensity <= 0.000_1 && self.cur_wet < 1e-4;
 
         // 1. Directional 1st-order early reflections into the HOA bus.
         let ec = self.er_cursor;
@@ -625,8 +639,10 @@ impl<const N: usize, const MAX_BUF: usize> CoupledGfdn<N, MAX_BUF> {
             };
             let raw = self.er_buf[ridx];
             self.er_lp[t] += (raw - self.er_lp[t]) * self.er_alpha[t];
-            let refl = self.er_lp[t] * tap.gain * self.cur_slap_boost * intensity.min(1.3);
-            axpy_in_place(hoa, &tap.hoa_weights[..CH.min(16)], refl);
+            if !muted {
+                let refl = self.er_lp[t] * tap.gain * self.cur_slap_boost * intensity.min(1.3);
+                axpy_in_place(hoa, &tap.hoa_weights[..CH.min(16)], refl);
+            }
         }
 
         // 2. Advance LFO phases and read all N delay lines with 3-band complementary absorption.
@@ -649,8 +665,10 @@ impl<const N: usize, const MAX_BUF: usize> CoupledGfdn<N, MAX_BUF> {
             let idx = self.cursors[i];
             let s = if self.lfo_enabled && Self::is_modulated_line(i) {
                 let lfo_idx = Self::lfo_slot(i);
-                let mod_tap = (self.delays[i] as f32)
+                let mut mod_tap = (self.delays[i] as f32)
                     + self.modulation_samples * libm::sinf(self.lfo_phase[lfo_idx]);
+                let max_tap = (len.saturating_sub(2)) as f32;
+                mod_tap = mod_tap.clamp(1.0, max_tap.max(1.0));
                 let d0 = libm::floorf(mod_tap) as usize;
                 let frac = (mod_tap - (d0 as f32)).clamp(0.0, 0.999);
                 let p0 = (idx + len - (d0 % len)) % len;
@@ -667,7 +685,10 @@ impl<const N: usize, const MAX_BUF: usize> CoupledGfdn<N, MAX_BUF> {
                     }
                 }
             } else {
-                self.delay_mem[base + idx]
+                // Read the configured delay, not the padded circular length.
+                let d = self.delays[i];
+                let ridx = if idx >= d { idx - d } else { idx + len - d };
+                self.delay_mem[base + ridx]
             };
 
             // Complementary 3-band split: low + mid + high == s identically (0.00 dB ripple).
@@ -787,10 +808,12 @@ impl<const N: usize, const MAX_BUF: usize> CoupledGfdn<N, MAX_BUF> {
         }
 
         // 5. Inject diffuse coupled tail into the shared HOA bus.
-        let out_scale = self.cur_wet * (0.24 / libm::sqrtf((N as f32) / 12.0));
-        let ch_n = CH.min(16);
-        for (&val, weights) in y.iter().zip(&self.line_hoa) {
-            axpy_in_place(hoa, &weights[..ch_n], val * out_scale);
+        if !muted {
+            let out_scale = self.cur_wet * (0.24 / libm::sqrtf((N as f32) / 12.0));
+            let ch_n = CH.min(16);
+            for (&val, weights) in y.iter().zip(&self.line_hoa) {
+                axpy_in_place(hoa, &weights[..ch_n], val * out_scale);
+            }
         }
     }
 
@@ -805,5 +828,20 @@ impl<const N: usize, const MAX_BUF: usize> CoupledGfdn<N, MAX_BUF> {
     /// Compute the exact configured delay line lengths (samples).
     pub fn delays(&self) -> &[usize; N] {
         &self.delays
+    }
+
+    /// Return the active feedback-matrix topology.
+    pub fn matrix_kind(&self) -> MatrixKind {
+        self.matrix_kind
+    }
+
+    /// Return the circular buffer length of line `i` (includes LFO padding).
+    pub fn line_length(&self, i: usize) -> usize {
+        self.lengths[i]
+    }
+
+    /// Return whether LFO chorus modulation is enabled.
+    pub fn lfo_enabled(&self) -> bool {
+        self.lfo_enabled
     }
 }

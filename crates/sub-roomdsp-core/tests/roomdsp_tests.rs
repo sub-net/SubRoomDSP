@@ -135,7 +135,7 @@ fn gfdn_rt60_accuracy_bounded_tail_and_zero_dc_drift() {
         // Hadamard (16 lines)
         let mut had = Box::new(CoupledGfdn::<16, 30_000>::new());
         had.configure(sr, &delays_16, MatrixKind::Hadamard).unwrap();
-        had.set_lfo_enabled(false);
+        had.set_lfo_enabled(true);
         had.set_interp_mode(InterpMode::ThiranAllPass);
         had.set_params(&params);
         had.snap_gains();
@@ -440,4 +440,244 @@ fn simd_kernels_match_scalar_bit_exact() {
     for (i, (&r, &g)) in dst_ref.iter().zip(&dst_got).enumerate() {
         assert_eq!(g.to_bits(), r.to_bits(), "bit mismatch at {i}");
     }
+}
+
+#[test]
+fn gfdn_rejects_short_delays_and_keeps_lfo_taps_positive() {
+    use sub_roomdsp_core::{min_gfdn_delay_samples, RoomError};
+    let mut gfdn = Box::new(CoupledGfdn::<12, 24_000>::new());
+    let mut delays = DEFAULT_DELAYS_12_48K;
+    delays[1] = 8;
+    assert_eq!(
+        gfdn.configure(48_000.0, &delays, MatrixKind::HouseholderCoupled)
+            .unwrap_err(),
+        RoomError::InvalidDelayConfig
+    );
+    assert!(min_gfdn_delay_samples(48_000.0) > 8);
+    gfdn.configure(
+        48_000.0,
+        &DEFAULT_DELAYS_12_48K,
+        MatrixKind::HouseholderCoupled,
+    )
+    .unwrap();
+    gfdn.set_lfo_enabled(false);
+    let mut hoa_off = [0.0f32; 9];
+    gfdn.process_into_hoa(1.0, &mut hoa_off);
+    gfdn.set_lfo_enabled(true);
+    for _ in 0..64 {
+        let mut hoa = [0.0f32; 9];
+        gfdn.process_into_hoa(0.0, &mut hoa);
+        assert!(hoa.iter().all(|v| v.is_finite()));
+    }
+}
+
+#[test]
+fn gfdn_lfo_off_does_not_use_modulation_padding_as_delay() {
+    let mut a = Box::new(CoupledGfdn::<12, 24_000>::new());
+    let mut b = Box::new(CoupledGfdn::<12, 24_000>::new());
+    a.configure(
+        48_000.0,
+        &DEFAULT_DELAYS_12_48K,
+        MatrixKind::HouseholderCoupled,
+    )
+    .unwrap();
+    b.configure(
+        48_000.0,
+        &DEFAULT_DELAYS_12_48K,
+        MatrixKind::HouseholderCoupled,
+    )
+    .unwrap();
+    a.set_lfo_enabled(false);
+    b.set_lfo_enabled(false);
+    let params = ReverbSceneParams {
+        sky_openness: 0.0,
+        intensity: 1.0,
+        abs_low: 0.0,
+        abs_mid: 0.0,
+        abs_high: 0.0,
+        ..ReverbSceneParams::default()
+    };
+    a.set_params(&params);
+    b.set_params(&params);
+    a.snap_gains();
+    b.snap_gains();
+    for i in 0..DEFAULT_DELAYS_12_48K[1] + 4 {
+        let mut ha = [0.0f32; 9];
+        let mut hb = [0.0f32; 9];
+        let x = if i == 0 { 1.0 } else { 0.0 };
+        a.process_into_hoa(x, &mut ha);
+        b.process_into_hoa(x, &mut hb);
+        assert_eq!(ha[0].to_bits(), hb[0].to_bits());
+    }
+    assert_eq!(a.line_length(1), DEFAULT_DELAYS_12_48K[1] + 16);
+}
+
+#[test]
+fn muted_intensity_still_advances_delay_clocks() {
+    let mut gfdn = Box::new(CoupledGfdn::<12, 24_000>::new());
+    gfdn.configure(
+        48_000.0,
+        &DEFAULT_DELAYS_12_48K,
+        MatrixKind::HouseholderCoupled,
+    )
+    .unwrap();
+    let mut params = ReverbSceneParams {
+        intensity: 0.0,
+        sky_openness: 0.0,
+        ..ReverbSceneParams::default()
+    };
+    gfdn.set_params(&params);
+    gfdn.snap_gains();
+    for i in 0..32 {
+        let mut hoa = [0.0f32; 9];
+        gfdn.process_into_hoa(if i == 0 { 1.0 } else { 0.0 }, &mut hoa);
+        assert!(hoa.iter().all(|v| v.abs() < 1e-6));
+    }
+    params.intensity = 1.0;
+    gfdn.set_params(&params);
+    gfdn.snap_gains();
+    let mut energy = 0.0f32;
+    for _ in 0..4096 {
+        let mut hoa = [0.0f32; 9];
+        gfdn.process_into_hoa(0.0, &mut hoa);
+        energy += hoa[0] * hoa[0];
+    }
+    assert!(energy > 0.0, "reverb tail must resume after mute");
+}
+
+#[test]
+fn woodworth_itd_scales_at_96k_without_hard_clip() {
+    let dec48 = Box::new(HoaDecoder::<9, 32>::new(HoaOrder::Order2, 48_000.0).unwrap());
+    let mut dec96 = Box::new(HoaDecoder::<9, 32>::new(HoaOrder::Order2, 96_000.0).unwrap());
+    let itd = dec48.woodworth_itd_s(1.0);
+    assert!((itd - dec96.woodworth_itd_s(1.0)).abs() < 1e-9);
+    let taps48 = itd * 48_000.0;
+    let taps96 = itd * 96_000.0;
+    assert!((taps96 / taps48 - 2.0).abs() < 1e-5);
+    let mut hoa = [0.0f32; 9];
+    hoa[0] = 1.0;
+    hoa[1] = 1.0;
+    for _ in 0..256 {
+        let (l, r) = dec96.decode_binaural(&hoa);
+        assert!(l.is_finite() && r.is_finite());
+    }
+}
+
+#[cfg(feature = "alloc")]
+#[test]
+fn srd1_rejects_unused_group_rt60_and_honors_sdn_flag() {
+    use sub_roomdsp_core::{
+        decode_srd1, encode_srd1, GfdnLineConfig, RoomError, RoomPreset, SdnWallNode,
+    };
+    let mut preset = RoomPreset {
+        gfdn: Some(GfdnLineConfig {
+            delays_samples: DEFAULT_DELAYS_12_48K.iter().map(|&d| d as u32).collect(),
+            group_ids: vec![0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            abs_bands: [0.2, 0.3, 0.4],
+            group_rt60_s: vec![1.2, 0.01],
+            coupling: 0.2,
+        }),
+        ..RoomPreset::default()
+    };
+    assert_eq!(
+        encode_srd1(&preset).unwrap_err(),
+        RoomError::UnstableFeedback
+    );
+    preset.gfdn.as_mut().unwrap().group_rt60_s = vec![1.2, 2.0];
+    preset.sdn_walls = vec![SdnWallNode {
+        pos_xyz: [1.0, 0.0, 0.0],
+        abs_bands: [0.1, 0.2, 0.3],
+    }];
+    let bytes = encode_srd1(&preset).unwrap();
+    let decoded = decode_srd1(&bytes).unwrap();
+    assert_eq!(decoded.sdn_walls.len(), 1);
+
+    let mut too_short = preset.clone();
+    too_short.gfdn.as_mut().unwrap().delays_samples[0] = 2;
+    assert_eq!(
+        encode_srd1(&too_short).unwrap_err(),
+        RoomError::InvalidDelayConfig
+    );
+}
+
+#[cfg(feature = "alloc")]
+#[test]
+fn apply_room_preset_is_transactional_and_loads_512_tap_fir() {
+    use sub_roomdsp_core::{
+        apply_room_preset, decode_srd1, encode_srd1, GfdnLineConfig, HoaOrder, HrtfMode,
+        MatrixKind, RoomPreset, MAX_ENGINE_DELAY_BUF, MAX_HRTF_TAPS,
+    };
+    let mut gfdn = Box::new(CoupledGfdn::<12, MAX_ENGINE_DELAY_BUF>::new());
+    gfdn.configure(
+        48_000.0,
+        &DEFAULT_DELAYS_12_48K,
+        MatrixKind::HouseholderCoupled,
+    )
+    .unwrap();
+    let mut dec =
+        Box::new(HoaDecoder::<16, MAX_HRTF_TAPS>::new(HoaOrder::Order2, 48_000.0).unwrap());
+    let mut fir = vec![0.0f32; 9 * 2 * 512];
+    fir[3] = 1.0;
+    fir[512 + 7] = 0.5;
+    let preset = RoomPreset {
+        hoa_order: HoaOrder::Order2,
+        matrix_kind: MatrixKind::Sdn,
+        hrtf_mode: HrtfMode::MaskedMagLs,
+        hrtf_taps: 512,
+        hrtf_sh_fir: Some(fir),
+        speaker_count: 2,
+        vbap_matrix: Some(vec![0.2; 18]),
+        gfdn: Some(GfdnLineConfig {
+            delays_samples: DEFAULT_DELAYS_12_48K.iter().map(|&d| d as u32).collect(),
+            group_ids: vec![0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1],
+            abs_bands: [0.2, 0.3, 0.4],
+            group_rt60_s: vec![1.1, 1.9],
+            coupling: 0.25,
+        }),
+        ..RoomPreset::default()
+    };
+    let bytes = encode_srd1(&preset).unwrap();
+    let decoded = decode_srd1(&bytes).unwrap();
+    apply_room_preset(&mut gfdn, &mut dec, &decoded, 48_000.0).unwrap();
+    assert_eq!(gfdn.matrix_kind(), MatrixKind::Sdn);
+    assert!(dec.hrtf_loaded());
+    let delays_before = *gfdn.delays();
+    let mut bad = decoded.clone();
+    bad.hrtf_taps = 2048;
+    assert!(apply_room_preset(&mut gfdn, &mut dec, &bad, 48_000.0).is_err());
+    assert_eq!(*gfdn.delays(), delays_before);
+    assert!(dec.hrtf_loaded());
+}
+
+#[cfg(feature = "alloc")]
+#[test]
+fn magls_baker_emits_finite_loadable_fir() {
+    use sub_roomdsp_core::bake_masked_magls_fir;
+    let fir = bake_masked_magls_fir(HoaOrder::Order2, 64, 48_000.0, 1_500.0).unwrap();
+    assert_eq!(fir.len(), 9 * 2 * 64);
+    assert!(fir.iter().all(|v| v.is_finite()));
+    assert!(fir.iter().any(|v| v.abs() > 1e-6));
+    let mut dec = Box::new(HoaDecoder::<9, 64>::new(HoaOrder::Order2, 48_000.0).unwrap());
+    dec.load_hrtf_fir(HrtfMode::MaskedMagLs, 64, &fir).unwrap();
+    let mut hoa = [0.0f32; 9];
+    hoa[0] = 1.0;
+    let (l, r) = dec.decode_binaural(&hoa);
+    assert!(l.is_finite() && r.is_finite());
+}
+
+#[cfg(feature = "alloc")]
+#[test]
+fn srd1_nan_and_truncated_payloads_fail_closed() {
+    use sub_roomdsp_core::{decode_srd1, encode_srd1, RoomError, RoomPreset};
+    let preset = RoomPreset::default();
+    let bytes = encode_srd1(&preset).unwrap();
+    assert_eq!(
+        decode_srd1(&bytes[..10]).unwrap_err(),
+        RoomError::TruncatedInput
+    );
+    let mut nan = bytes.clone();
+    nan[28..32].copy_from_slice(&f32::NAN.to_le_bytes());
+    let hc = crc32c(&nan[0..60]);
+    nan[60..64].copy_from_slice(&hc.to_le_bytes());
+    assert_eq!(decode_srd1(&nan).unwrap_err(), RoomError::InvalidHeader);
 }

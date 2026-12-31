@@ -31,9 +31,14 @@ pub use hoa::{
 
 #[cfg(feature = "alloc")]
 pub use srd1::{
-    decode_srd1, encode_srd1, parse_srd1_header, ErTapConfig, GfdnLineConfig, RoomPreset,
-    SdnWallNode, Srd1Header,
+    apply_room_preset, decode_srd1, encode_srd1, parse_srd1_header, ErTapConfig, GfdnLineConfig,
+    RoomPreset, SdnWallNode, Srd1Header,
 };
+
+#[cfg(feature = "alloc")]
+pub mod magls;
+#[cfg(feature = "alloc")]
+pub use magls::bake_masked_magls_fir;
 
 /// Reference sample rate in Hz used for default delay lengths and one-pole alphas.
 pub const REF_SAMPLE_RATE_HZ: f32 = 48_000.0;
@@ -58,6 +63,24 @@ pub const MAX_ER_TAPS_CAP: usize = 32;
 pub const MAX_SPEAKERS: usize = 32;
 pub const MAX_HRTF_TAPS: usize = 1024;
 pub const MAX_PAYLOAD_BYTES: usize = 16_777_216;
+/// Maximum SDN wall nodes accepted in one `SRD1` payload.
+pub const MAX_SDN_WALLS: usize = 256;
+/// Flat GFDN delay storage that covers 12 default lines at `768 kHz`.
+pub const MAX_ENGINE_DELAY_BUF: usize = 524_288;
+/// LFO chorus depth in seconds (`±0.29 ms`).
+pub const LFO_MODULATION_S: f32 = 0.000_29;
+
+/// Minimum delay-line length that keeps LFO taps strictly positive.
+#[inline]
+pub fn min_gfdn_delay_samples(sample_rate_hz: f32) -> usize {
+    let sr = if sample_rate_hz.is_finite() {
+        sample_rate_hz.clamp(MIN_SAMPLE_RATE_HZ, MAX_SAMPLE_RATE_HZ)
+    } else {
+        REF_SAMPLE_RATE_HZ
+    };
+    let mod_pad = (libm::ceilf(LFO_MODULATION_S * sr) as usize).saturating_add(2);
+    mod_pad.saturating_add(2).max(4)
+}
 
 /// Supported sample-rate bounds in Hz.
 pub const MIN_SAMPLE_RATE_HZ: f32 = 8_000.0;

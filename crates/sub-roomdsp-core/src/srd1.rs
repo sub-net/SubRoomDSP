@@ -1,21 +1,24 @@
 //! Binary preset and filter-table wire format (`SRD1`) with CRC-32C validation
 //! and strict allocation-bomb guards.
 
+use alloc::boxed::Box;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::analysis::{check_matrix_orthogonality, estimate_spectral_radius};
 use crate::crc32c::crc32c;
+use crate::decoder::HoaDecoder;
 use crate::decoder::HrtfMode;
 use crate::gfdn::MatrixKind;
+use crate::gfdn::{rescale_coprime_delays, CoupledGfdn, EarlyReflectionTap, ReverbSceneParams};
 use crate::hoa::HoaOrder;
 use crate::{
-    RoomError, DEFAULT_HEAD_RADIUS_M, DEFAULT_SPEED_OF_SOUND_MPS, FLAG_HAS_ER, FLAG_HAS_GFDN,
-    FLAG_HAS_HRTF_FIR, FLAG_HAS_SDN_GEOM, FLAG_HAS_VBAP, MAX_DELAY_LINES, MAX_DELAY_SAMPLES,
-    MAX_ER_TAPS_CAP, MAX_GROUPS, MAX_HOA_ORDER, MAX_HRTF_TAPS, MAX_PAYLOAD_BYTES,
-    MAX_SAMPLE_RATE_HZ, MAX_SPEAKERS, MIN_SAMPLE_RATE_HZ, REF_SAMPLE_RATE_HZ, SRD1_HEADER_LEN,
-    SRD1_MAGIC, SRD1_VERSION,
+    min_gfdn_delay_samples, RoomError, DEFAULT_HEAD_RADIUS_M, DEFAULT_SPEED_OF_SOUND_MPS,
+    FLAG_HAS_ER, FLAG_HAS_GFDN, FLAG_HAS_HRTF_FIR, FLAG_HAS_SDN_GEOM, FLAG_HAS_VBAP,
+    MAX_DELAY_LINES, MAX_DELAY_SAMPLES, MAX_ER_TAPS_CAP, MAX_GROUPS, MAX_HOA_ORDER, MAX_HRTF_TAPS,
+    MAX_PAYLOAD_BYTES, MAX_SAMPLE_RATE_HZ, MAX_SDN_WALLS, MAX_SPEAKERS, MIN_SAMPLE_RATE_HZ,
+    REF_SAMPLE_RATE_HZ, SRD1_HEADER_LEN, SRD1_MAGIC, SRD1_VERSION,
 };
 
 const TAG_GFDN_LINES: u16 = 1;
@@ -287,7 +290,8 @@ pub fn encode_srd1(preset: &RoomPreset) -> Result<Vec<u8>, RoomError> {
         let mut gains = vec![0.0f32; n];
         for i in 0..n {
             let d = gfdn.delays_samples[i];
-            if !(2..MAX_DELAY_SAMPLES as u32).contains(&d) {
+            let min_d = min_gfdn_delay_samples(sr_f) as u32;
+            if d < min_d || d >= MAX_DELAY_SAMPLES as u32 {
                 return Err(RoomError::InvalidDelayConfig);
             }
             let gid = gfdn.group_ids[i] as usize;
@@ -295,14 +299,16 @@ pub fn encode_srd1(preset: &RoomPreset) -> Result<Vec<u8>, RoomError> {
                 return Err(RoomError::InvalidDelayConfig);
             }
             let rt60 = gfdn.group_rt60_s[gid];
-            if !rt60.is_finite() || rt60 <= 0.05 {
-                return Err(RoomError::UnstableFeedback);
-            }
             let fb = libm::powf(10.0, -3.0 * ((d as f32) / sr_f) / rt60);
             if !fb.is_finite() || fb >= 1.0 {
                 return Err(RoomError::UnstableFeedback);
             }
             gains[i] = fb;
+        }
+        for &rt60 in &gfdn.group_rt60_s {
+            if !rt60.is_finite() || rt60 <= 0.05 {
+                return Err(RoomError::UnstableFeedback);
+            }
         }
         let mut body = Vec::with_capacity(n * 5 + 16 + g * 4);
         for &d in &gfdn.delays_samples {
@@ -400,6 +406,9 @@ pub fn encode_srd1(preset: &RoomPreset) -> Result<Vec<u8>, RoomError> {
     }
 
     if !preset.sdn_walls.is_empty() {
+        if preset.sdn_walls.len() > MAX_SDN_WALLS {
+            return Err(RoomError::InvalidHeader);
+        }
         let mut sb = Vec::with_capacity(preset.sdn_walls.len() * 24);
         for wall in &preset.sdn_walls {
             if wall.pos_xyz.iter().any(|v| !v.is_finite())
@@ -510,7 +519,8 @@ pub fn decode_srd1(bytes: &[u8]) -> Result<RoomPreset, RoomError> {
                 let mut off = 0usize;
                 for _ in 0..n {
                     let d = read_u32(body, off);
-                    if !(2..MAX_DELAY_SAMPLES as u32).contains(&d) {
+                    let min_d = min_gfdn_delay_samples(sr_f) as u32;
+                    if d < min_d || d >= MAX_DELAY_SAMPLES as u32 {
                         return Err(RoomError::InvalidDelayConfig);
                     }
                     delays_samples.push(d);
@@ -656,6 +666,9 @@ pub fn decode_srd1(bytes: &[u8]) -> Result<RoomPreset, RoomError> {
                     return Err(RoomError::InvalidHeader);
                 }
                 let cnt = len / 24;
+                if cnt > MAX_SDN_WALLS {
+                    return Err(RoomError::InvalidHeader);
+                }
                 let mut walls = Vec::with_capacity(cnt);
                 for i in 0..cnt {
                     let off = i * 24;
@@ -702,6 +715,12 @@ pub fn decode_srd1(bytes: &[u8]) -> Result<RoomPreset, RoomError> {
     if (hdr.flags & FLAG_HAS_VBAP) != 0 && preset.vbap_matrix.is_none() {
         return Err(RoomError::InvalidSpeakerCount);
     }
+    if (hdr.flags & FLAG_HAS_SDN_GEOM) != 0 && preset.sdn_walls.is_empty() {
+        return Err(RoomError::InvalidHeader);
+    }
+    if (hdr.flags & FLAG_HAS_SDN_GEOM) == 0 && !preset.sdn_walls.is_empty() {
+        return Err(RoomError::InvalidHeader);
+    }
     if let (Some(ref mat), Some(ref gvec)) = (&preset.custom_matrix, &gains) {
         let n = hdr.delay_line_count as usize;
         if estimate_spectral_radius(n, mat, gvec)? >= 1.0 {
@@ -710,4 +729,167 @@ pub fn decode_srd1(bytes: &[u8]) -> Result<RoomPreset, RoomError> {
     }
 
     Ok(preset)
+}
+
+fn delays_for_engine<const N: usize>(
+    preset: &RoomPreset,
+    sample_rate_hz: f32,
+) -> Result<[usize; N], RoomError> {
+    let mut delays = [0usize; N];
+    if let Some(ref g) = preset.gfdn {
+        if g.delays_samples.len() != N {
+            return Err(RoomError::InvalidDelayConfig);
+        }
+        let src_sr = preset.ref_sample_rate as f32;
+        if (src_sr - sample_rate_hz).abs() < 0.5 {
+            for (dst, &d) in delays.iter_mut().zip(&g.delays_samples) {
+                *dst = d as usize;
+            }
+        } else {
+            let mut as_48k = [0usize; N];
+            let to_48k = REF_SAMPLE_RATE_HZ / src_sr;
+            for (dst, &d) in as_48k.iter_mut().zip(&g.delays_samples) {
+                *dst = (libm::roundf((d as f32) * to_48k) as usize).max(4);
+            }
+            rescale_coprime_delays(&as_48k, sample_rate_hz, &mut delays)?;
+        }
+        Ok(delays)
+    } else if N == 12 {
+        rescale_coprime_delays(
+            &crate::gfdn::DEFAULT_DELAYS_12_48K,
+            sample_rate_hz,
+            &mut delays,
+        )?;
+        Ok(delays)
+    } else {
+        Err(RoomError::InvalidDelayConfig)
+    }
+}
+
+/// Apply a decoded `SRD1` preset transactionally.
+///
+/// The function builds replacement GFDN and decoder state first. Live `gfdn` and
+/// `decoder` stay unchanged when validation or configuration fails.
+pub fn apply_room_preset<
+    const N: usize,
+    const MAX_BUF: usize,
+    const CH: usize,
+    const MAX_TAPS: usize,
+>(
+    gfdn: &mut Box<CoupledGfdn<N, MAX_BUF>>,
+    decoder: &mut Box<HoaDecoder<CH, MAX_TAPS>>,
+    preset: &RoomPreset,
+    sample_rate_hz: f32,
+) -> Result<(), RoomError> {
+    if CH < preset.hoa_order.channels() {
+        return Err(RoomError::InvalidOrder);
+    }
+    if let Some(ref fir) = preset.hrtf_sh_fir {
+        if preset.hrtf_taps > MAX_TAPS
+            || fir.len() != preset.hoa_order.channels() * 2 * preset.hrtf_taps
+        {
+            return Err(RoomError::InvalidHrtfConfig);
+        }
+    }
+
+    let delays = delays_for_engine::<N>(preset, sample_rate_hz)?;
+    let mut next_gfdn = Box::new(CoupledGfdn::<N, MAX_BUF>::new());
+    next_gfdn.set_hoa_order(preset.hoa_order);
+    next_gfdn.set_speed_of_sound(preset.speed_of_sound_mps);
+
+    if let Some(ref g) = preset.gfdn {
+        let groups = g.group_rt60_s.len().clamp(1, MAX_GROUPS);
+        let mut group_ids = [0u8; N];
+        if g.group_ids.len() != N {
+            return Err(RoomError::InvalidDelayConfig);
+        }
+        group_ids.copy_from_slice(&g.group_ids);
+        next_gfdn.configure_grouped(
+            sample_rate_hz,
+            &delays,
+            groups,
+            &group_ids,
+            preset.matrix_kind,
+        )?;
+        if preset.matrix_kind == MatrixKind::CustomOrtho {
+            let mat_src = preset
+                .custom_matrix
+                .as_ref()
+                .ok_or(RoomError::NonOrthogonalMatrix)?;
+            if mat_src.len() != N * N {
+                return Err(RoomError::InvalidDelayConfig);
+            }
+            let mut mat = [[0.0f32; N]; N];
+            for i in 0..N {
+                for j in 0..N {
+                    mat[i][j] = mat_src[i * N + j];
+                }
+            }
+            next_gfdn.set_custom_matrix(&mat)?;
+        }
+        let mut p = ReverbSceneParams {
+            abs_low: g.abs_bands[0],
+            abs_mid: g.abs_bands[1],
+            abs_high: g.abs_bands[2],
+            coupling: g.coupling,
+            rt60_s: g.group_rt60_s.first().copied().unwrap_or(1.0),
+            sky_openness: 0.1,
+            mfp_m: 12.0,
+            ..ReverbSceneParams::default()
+        };
+        for (i, &rt) in g.group_rt60_s.iter().take(MAX_GROUPS).enumerate() {
+            p.group_rt60_s[i] = rt;
+        }
+        p.use_group_rt60 = g.group_rt60_s.len() > 1;
+        p.er_count = preset.er_taps.len().min(32);
+        for (i, tap) in preset.er_taps.iter().take(p.er_count).enumerate() {
+            p.er_taps[i] = EarlyReflectionTap::from_wall(
+                preset.hoa_order,
+                tap.dir_xyz,
+                tap.dist_m,
+                tap.abs_mid,
+                tap.abs_high,
+                preset.speed_of_sound_mps,
+            );
+        }
+        next_gfdn.set_params(&p);
+    } else {
+        next_gfdn.configure(sample_rate_hz, &delays, preset.matrix_kind)?;
+        let mut p = ReverbSceneParams {
+            er_count: preset.er_taps.len().min(32),
+            ..ReverbSceneParams::default()
+        };
+        for (i, tap) in preset.er_taps.iter().take(p.er_count).enumerate() {
+            p.er_taps[i] = EarlyReflectionTap::from_wall(
+                preset.hoa_order,
+                tap.dir_xyz,
+                tap.dist_m,
+                tap.abs_mid,
+                tap.abs_high,
+                preset.speed_of_sound_mps,
+            );
+        }
+        next_gfdn.set_params(&p);
+    }
+
+    let mut next_dec = Box::new(HoaDecoder::<CH, MAX_TAPS>::new(
+        preset.hoa_order,
+        sample_rate_hz,
+    )?);
+    next_dec.set_acoustics(preset.speed_of_sound_mps, preset.head_radius_m);
+    if let Some(ref fir) = preset.hrtf_sh_fir {
+        next_dec.load_hrtf_fir(preset.hrtf_mode, preset.hrtf_taps, fir)?;
+    } else {
+        next_dec.clear_hrtf();
+        if preset.hrtf_mode != crate::decoder::HrtfMode::AnalyticalWoodworth {
+            return Err(RoomError::InvalidHrtfConfig);
+        }
+    }
+    if let Some(ref vbap) = preset.vbap_matrix {
+        next_dec.load_vbap_matrix(preset.speaker_count, vbap)?;
+    }
+
+    *gfdn = next_gfdn;
+    *decoder = next_dec;
+    Ok(())
 }
