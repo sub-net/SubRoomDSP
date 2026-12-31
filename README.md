@@ -2,6 +2,8 @@
 
 Pure-Rust `#![no_std]` zero-allocation spatial room acoustics and Ambisonics DSP library.
 
+The workspace minimum supported Rust version (MSRV) is `1.89`.
+
 ## Crates
 
 | Crate | Purpose |

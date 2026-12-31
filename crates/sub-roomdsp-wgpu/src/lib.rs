@@ -165,6 +165,29 @@ impl GpuWorkspace {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn buffer_fits(limits: &wgpu::Limits, bytes: u64) -> bool {
+    bytes <= u64::from(limits.max_storage_buffer_binding_size) && bytes <= limits.max_buffer_size
+}
+
+/// Sample index of an image-source delay, or `None` when the tap falls outside the IR.
+#[cfg(not(target_arch = "wasm32"))]
+fn arir_delay_index(
+    dist_m: f32,
+    speed_of_sound_mps: f32,
+    sample_rate_hz: f32,
+    frame_count: usize,
+) -> Option<usize> {
+    let delay_f = (dist_m / speed_of_sound_mps) * sample_rate_hz;
+    if !delay_f.is_finite() || delay_f < 0.0 {
+        return None;
+    }
+    if delay_f >= frame_count as f32 {
+        return None;
+    }
+    Some(delay_f.floor() as usize)
+}
+
 /// Bake a planar `[ch * frame_count + t]` ARIR on the GPU using `arir_image_source.wgsl`.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn bake_arir_gpu(
@@ -244,6 +267,10 @@ pub fn bake_arir_gpu(
             contents: bytemuck::bytes_of(&params),
             usage: wgpu::BufferUsages::UNIFORM,
         });
+    let src_bytes = (gpu_sources.len() * core::mem::size_of::<ImageSourceGpu>()) as u64;
+    if !buffer_fits(&limits, src_bytes) {
+        return Err(WgpuError::InvalidInput);
+    }
     let src_buf = ctx
         .device
         .create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -253,13 +280,13 @@ pub fn bake_arir_gpu(
         });
     let mut buckets: Vec<Vec<u32>> = vec![Vec::new(); frame_count];
     for (si, tap) in sources.iter().enumerate() {
-        let delay_f = (tap.dist_m / c_mps) * sample_rate_hz;
-        let idx = delay_f.max(0.0).floor() as usize;
-        if idx < frame_count {
+        if let Some(idx) = arir_delay_index(tap.dist_m, c_mps, sample_rate_hz, frame_count) {
             buckets[idx].push(si as u32);
-        }
-        if idx + 1 < frame_count {
-            buckets[idx + 1].push(si as u32);
+            if let Some(next) = idx.checked_add(1) {
+                if next < frame_count {
+                    buckets[next].push(si as u32);
+                }
+            }
         }
     }
     let mut bucket_off = Vec::with_capacity(frame_count + 1);
@@ -271,6 +298,11 @@ pub fn bake_arir_gpu(
     }
     if bucket_src.is_empty() {
         bucket_src.push(0);
+    }
+    let off_bytes = (bucket_off.len() * core::mem::size_of::<u32>()) as u64;
+    let buck_bytes = (bucket_src.len() * core::mem::size_of::<u32>()) as u64;
+    if !buffer_fits(&limits, off_bytes) || !buffer_fits(&limits, buck_bytes) {
+        return Err(WgpuError::InvalidInput);
     }
     let off_buf = ctx
         .device
@@ -348,4 +380,16 @@ pub fn bake_arir_gpu(
     drop(data);
     read_buf.unmap();
     Ok(result)
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::arir_delay_index;
+
+    #[test]
+    fn extreme_finite_distance_does_not_overflow_index() {
+        assert_eq!(arir_delay_index(f32::MAX, 343.0, 48_000.0, 1024), None);
+        assert_eq!(arir_delay_index(3.43, 343.0, 48_000.0, 1024), Some(480));
+        assert_eq!(arir_delay_index(0.0, 343.0, 48_000.0, 1024), Some(0));
+    }
 }

@@ -16,6 +16,8 @@ pub mod hoa;
 pub mod simd;
 
 #[cfg(feature = "alloc")]
+pub mod engine;
+#[cfg(feature = "alloc")]
 pub mod srd1;
 
 pub use analysis::{
@@ -33,6 +35,8 @@ pub use hoa::{
     max_re_weight, rotate_hoa_quat, rotate_hoa_z_y_z, HoaOrder, SpeakerLayout,
 };
 
+#[cfg(feature = "alloc")]
+pub use engine::{apply_runtime_preset, preset_line_count, RuntimeGfdn};
 #[cfg(feature = "alloc")]
 pub use srd1::{
     apply_room_preset, decode_srd1, encode_srd1, parse_srd1_header, ErTapConfig, GfdnLineConfig,
@@ -69,8 +73,9 @@ pub const MAX_HRTF_TAPS: usize = 1024;
 pub const MAX_PAYLOAD_BYTES: usize = 16_777_216;
 /// Maximum SDN wall nodes accepted in one `SRD1` payload.
 pub const MAX_SDN_WALLS: usize = 256;
-/// Flat GFDN delay storage that covers 12 default lines at `768 kHz`.
-pub const MAX_ENGINE_DELAY_BUF: usize = 524_288;
+/// Flat GFDN delay storage that covers 12 default lines at `768 kHz` and
+/// 16 lines of `48_000` samples plus LFO padding.
+pub const MAX_ENGINE_DELAY_BUF: usize = 786_432;
 /// LFO chorus depth in seconds (`±0.29 ms`).
 pub const LFO_MODULATION_S: f32 = 0.000_29;
 

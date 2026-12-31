@@ -55,6 +55,26 @@ fn dot_axpy_stereo_parity_across_tails() {
 }
 
 #[test]
+fn stereo_asymmetric_fir_lengths_match_scalar() {
+    let hist: Vec<f32> = (0..30).map(|i| ((i as f32) * 0.173).sin()).collect();
+    let fir_l: Vec<f32> = (0..30).map(|i| ((i as f32) * 0.291).cos()).collect();
+    let fir_r = vec![0.417f32];
+    let (gl, gr) = dot_product_stereo(&hist, &fir_l, &fir_r);
+    let (sl, sr) = dot_product_stereo_scalar(&hist, &fir_l, &fir_r);
+    assert_eq!(gl.to_bits(), sl.to_bits(), "asymmetric stereo L (30,1)");
+    assert_eq!(gr.to_bits(), sr.to_bits(), "asymmetric stereo R (30,1)");
+    assert_eq!(gl.to_bits(), dot_product_scalar(&hist, &fir_l).to_bits());
+    assert_eq!(sr.to_bits(), (hist[0] * fir_r[0]).to_bits());
+
+    let fir_r30: Vec<f32> = (0..30).map(|i| ((i as f32) * 0.117).sin()).collect();
+    let fir_l1 = vec![-0.25f32];
+    let (gl, gr) = dot_product_stereo(&hist, &fir_l1, &fir_r30);
+    let (sl, sr) = dot_product_stereo_scalar(&hist, &fir_l1, &fir_r30);
+    assert_eq!(gl.to_bits(), sl.to_bits(), "asymmetric stereo L (1,30)");
+    assert_eq!(gr.to_bits(), sr.to_bits(), "asymmetric stereo R (1,30)");
+}
+
+#[test]
 fn unaligned_tail_slices_match_scalar() {
     let mut raw_a = [0.0f32; 40];
     let mut raw_b = [0.0f32; 40];

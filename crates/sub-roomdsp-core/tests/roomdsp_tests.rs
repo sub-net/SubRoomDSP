@@ -651,6 +651,61 @@ fn apply_room_preset_is_transactional_and_loads_512_tap_fir() {
 
 #[cfg(feature = "alloc")]
 #[test]
+fn runtime_preset_loads_hadamard_and_long_delays() {
+    use sub_roomdsp_core::{
+        apply_runtime_preset, decode_srd1, encode_srd1, GfdnLineConfig, HoaOrder, MatrixKind,
+        RoomPreset, RuntimeGfdn, MAX_HRTF_TAPS,
+    };
+    let mut gfdn = RuntimeGfdn::new(12).unwrap();
+    gfdn.configure(
+        48_000.0,
+        &DEFAULT_DELAYS_12_48K,
+        MatrixKind::HouseholderCoupled,
+    )
+    .unwrap();
+    let mut dec =
+        Box::new(HoaDecoder::<16, MAX_HRTF_TAPS>::new(HoaOrder::Order2, 48_000.0).unwrap());
+    let delays_16 = [
+        887u32, 941, 1009, 1069, 1129, 1193, 1259, 1327, 1399, 1471, 1543, 1613, 1693, 1777, 1861,
+        1949,
+    ];
+    for n in [4usize, 8, 16] {
+        let preset = RoomPreset {
+            hoa_order: HoaOrder::Order2,
+            matrix_kind: MatrixKind::Hadamard,
+            gfdn: Some(GfdnLineConfig {
+                delays_samples: delays_16[..n].to_vec(),
+                group_ids: vec![0; n],
+                abs_bands: [0.2, 0.3, 0.4],
+                group_rt60_s: vec![1.2],
+                coupling: 0.3,
+            }),
+            ..RoomPreset::default()
+        };
+        let decoded = decode_srd1(&encode_srd1(&preset).unwrap()).unwrap();
+        apply_runtime_preset(&mut gfdn, &mut dec, &decoded, 48_000.0).unwrap();
+        assert_eq!(gfdn.line_count(), n);
+        assert_eq!(gfdn.matrix_kind(), MatrixKind::Hadamard);
+    }
+    let long = RoomPreset {
+        hoa_order: HoaOrder::Order2,
+        matrix_kind: MatrixKind::HouseholderCoupled,
+        gfdn: Some(GfdnLineConfig {
+            delays_samples: vec![48_000; 12],
+            group_ids: vec![0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1],
+            abs_bands: [0.2, 0.3, 0.4],
+            group_rt60_s: vec![1.2, 2.0],
+            coupling: 0.3,
+        }),
+        ..RoomPreset::default()
+    };
+    let decoded = decode_srd1(&encode_srd1(&long).unwrap()).unwrap();
+    apply_runtime_preset(&mut gfdn, &mut dec, &decoded, 48_000.0).unwrap();
+    assert_eq!(gfdn.line_count(), 12);
+}
+
+#[cfg(feature = "alloc")]
+#[test]
 fn magls_baker_emits_finite_loadable_fir() {
     use sub_roomdsp_core::bake_masked_magls_fir;
     let fir = bake_masked_magls_fir(HoaOrder::Order2, 64, 48_000.0, 1_500.0).unwrap();

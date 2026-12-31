@@ -7,7 +7,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::hoa::{hoa_weights, HoaOrder};
-use crate::simd::{axpy_in_place, fwht_in_place, shape_delay_lines};
+use crate::simd::{axpy_in_place_scalar, fwht_in_place, shape_delay_lines};
 use crate::{
     finite, min_gfdn_delay_samples, rescale_alpha, RoomError, DEFAULT_SPEED_OF_SOUND_MPS,
     LFO_MODULATION_S, MAX_DELAY_LINES, MAX_DELAY_SAMPLES, MAX_GROUPS, MAX_SAMPLE_RATE_HZ,
@@ -659,7 +659,7 @@ impl<const N: usize, const MAX_BUF: usize> CoupledGfdn<N, MAX_BUF> {
             self.er_lp[t] += (raw - self.er_lp[t]) * self.er_alpha[t];
             if !muted {
                 let refl = self.er_lp[t] * tap.gain * self.cur_slap_boost * intensity.min(1.3);
-                axpy_in_place(hoa, &tap.hoa_weights[..CH.min(16)], refl);
+                axpy_in_place_scalar(hoa, &tap.hoa_weights[..CH.min(16)], refl);
             }
         }
 
@@ -821,7 +821,7 @@ impl<const N: usize, const MAX_BUF: usize> CoupledGfdn<N, MAX_BUF> {
             let out_scale = self.cur_wet * (0.24 / libm::sqrtf((N as f32) / 12.0));
             let ch_n = CH.min(16);
             for (&val, weights) in y.iter().zip(&self.line_hoa) {
-                axpy_in_place(hoa, &weights[..ch_n], val * out_scale);
+                axpy_in_place_scalar(hoa, &weights[..ch_n], val * out_scale);
             }
         }
     }

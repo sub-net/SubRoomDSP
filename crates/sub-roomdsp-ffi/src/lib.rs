@@ -1,14 +1,15 @@
 //! Panic-safe C99 FFI bindings for `SubRoomDSP`.
 
 use std::ffi::{c_char, c_int, CStr};
+use std::mem::MaybeUninit;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::ptr;
 use std::slice;
 
 use sub_roomdsp_core::{
-    apply_room_preset, decode_srd1, rescale_coprime_delays, CoupledGfdn, HoaDecoder, HoaOrder,
-    MatrixKind, ReverbSceneParams, RoomError, DEFAULT_DELAYS_12_48K, MAX_ENGINE_DELAY_BUF,
-    MAX_HRTF_TAPS, MAX_SAMPLE_RATE_HZ, MAX_SPEAKERS, MIN_SAMPLE_RATE_HZ,
+    apply_runtime_preset, decode_srd1, rescale_coprime_delays, HoaDecoder, HoaOrder, MatrixKind,
+    ReverbSceneParams, RoomError, RuntimeGfdn, DEFAULT_DELAYS_12_48K, MAX_HRTF_TAPS,
+    MAX_SAMPLE_RATE_HZ, MAX_SPEAKERS, MIN_SAMPLE_RATE_HZ,
 };
 
 pub const SUB_ROOMDSP_OK: c_int = 0;
@@ -33,7 +34,7 @@ pub struct SubRoomDspParams {
 pub struct SubRoomDspHandle {
     order: HoaOrder,
     sample_rate_hz: f32,
-    gfdn: Box<CoupledGfdn<12, MAX_ENGINE_DELAY_BUF>>,
+    gfdn: RuntimeGfdn,
     decoder: Box<HoaDecoder<16, MAX_HRTF_TAPS>>,
     last_code: c_int,
     last_error: &'static CStr,
@@ -112,6 +113,10 @@ fn ranges_overlap(a: *const f32, b: *const f32, frames: usize) -> bool {
     a0 < b1 && b0 < a1
 }
 
+fn f32_slice_len_ok(len: usize) -> bool {
+    len <= (isize::MAX as usize) / core::mem::size_of::<f32>()
+}
+
 #[no_mangle]
 pub extern "C" fn sub_roomdsp_create(sample_rate_hz: f32, hoa_order: u8) -> *mut SubRoomDspHandle {
     let res = catch_unwind(|| {
@@ -123,7 +128,7 @@ pub extern "C" fn sub_roomdsp_create(sample_rate_hz: f32, hoa_order: u8) -> *mut
         let order = HoaOrder::from_u8(hoa_order).ok()?;
         let mut delays = [0usize; 12];
         rescale_coprime_delays(&DEFAULT_DELAYS_12_48K, sample_rate_hz, &mut delays).ok()?;
-        let mut gfdn = Box::new(CoupledGfdn::<12, MAX_ENGINE_DELAY_BUF>::new());
+        let mut gfdn = RuntimeGfdn::new(12).ok()?;
         gfdn.set_hoa_order(order);
         gfdn.configure(sample_rate_hz, &delays, MatrixKind::HouseholderCoupled)
             .ok()?;
@@ -171,7 +176,7 @@ pub unsafe extern "C" fn sub_roomdsp_load_srd1(
     match catch_unwind(AssertUnwindSafe(|| {
         let bytes = slice::from_raw_parts(data, len);
         let preset = decode_srd1(bytes)?;
-        apply_room_preset(&mut h.gfdn, &mut h.decoder, &preset, h.sample_rate_hz)?;
+        apply_runtime_preset(&mut h.gfdn, &mut h.decoder, &preset, h.sample_rate_hz)?;
         h.order = preset.hoa_order;
         Ok::<(), RoomError>(())
     })) {
@@ -234,6 +239,12 @@ pub unsafe extern "C" fn sub_roomdsp_process_block(
     if !aligned_f32(send_mono) || !aligned_f32_mut(out_left) || !aligned_f32_mut(out_right) {
         return h.set_err(SUB_ROOMDSP_ERR_INVALID, c"unaligned f32 buffer");
     }
+    if !f32_slice_len_ok(frames) {
+        return h.set_err(
+            SUB_ROOMDSP_ERR_INVALID,
+            c"audio buffer length exceeds isize::MAX",
+        );
+    }
     if ranges_overlap(send_mono, out_left, frames)
         || ranges_overlap(send_mono, out_right, frames)
         || ranges_overlap(out_left, out_right, frames)
@@ -242,14 +253,14 @@ pub unsafe extern "C" fn sub_roomdsp_process_block(
     }
     match catch_unwind(AssertUnwindSafe(|| {
         let input = slice::from_raw_parts(send_mono, frames);
-        let left = slice::from_raw_parts_mut(out_left, frames);
-        let right = slice::from_raw_parts_mut(out_right, frames);
+        let left = slice::from_raw_parts_mut(out_left.cast::<MaybeUninit<f32>>(), frames);
+        let right = slice::from_raw_parts_mut(out_right.cast::<MaybeUninit<f32>>(), frames);
         for i in 0..frames {
             let mut hoa = [0.0f32; 16];
             h.gfdn.process_into_hoa(input[i], &mut hoa);
             let (dl, dr) = h.decoder.decode_binaural(&hoa);
-            left[i] = dl;
-            right[i] = dr;
+            left[i].write(dl);
+            right[i].write(dr);
         }
     })) {
         Ok(()) => SUB_ROOMDSP_OK,
@@ -280,6 +291,12 @@ pub unsafe extern "C" fn sub_roomdsp_decode_hoa_binaural(
     if !aligned_f32(hoa_frame) || !aligned_f32_mut(out_left) || !aligned_f32_mut(out_right) {
         return h.set_err(SUB_ROOMDSP_ERR_INVALID, c"unaligned f32 buffer");
     }
+    if !f32_slice_len_ok(hoa_channels) {
+        return h.set_err(
+            SUB_ROOMDSP_ERR_INVALID,
+            c"audio buffer length exceeds isize::MAX",
+        );
+    }
     if ranges_overlap(out_left, out_right, 1) {
         return h.set_err(SUB_ROOMDSP_ERR_INVALID, c"overlapping audio buffers");
     }
@@ -288,8 +305,8 @@ pub unsafe extern "C" fn sub_roomdsp_decode_hoa_binaural(
         let mut frame = [0.0f32; 16];
         frame[..hoa_channels].copy_from_slice(src);
         let (dl, dr) = h.decoder.decode_binaural(&frame);
-        *out_left = dl;
-        *out_right = dr;
+        out_left.write(dl);
+        out_right.write(dr);
     })) {
         Ok(()) => SUB_ROOMDSP_OK,
         Err(_) => h.set_err(
@@ -327,6 +344,9 @@ pub unsafe extern "C" fn sub_roomdsp_decode_hoa_vbap(
     if !aligned_f32(hoa_frame) || !aligned_f32_mut(out_speakers) {
         return SUB_ROOMDSP_ERR_INVALID;
     }
+    if !f32_slice_len_ok(hoa_channels) || !f32_slice_len_ok(speaker_count) {
+        return SUB_ROOMDSP_ERR_INVALID;
+    }
     match catch_unwind(AssertUnwindSafe(|| {
         let src = slice::from_raw_parts(hoa_frame, hoa_channels);
         let mut frame = [0.0f32; 16];
@@ -334,10 +354,9 @@ pub unsafe extern "C" fn sub_roomdsp_decode_hoa_vbap(
         let mut spk = [0.0f32; 32];
         h.decoder.decode_vbap(&frame, &mut spk);
         let n = h.decoder.speaker_count();
-        let dst = slice::from_raw_parts_mut(out_speakers, speaker_count);
-        dst[..n].copy_from_slice(&spk[..n]);
-        for slot in dst.iter_mut().skip(n) {
-            *slot = 0.0;
+        let dst = slice::from_raw_parts_mut(out_speakers.cast::<MaybeUninit<f32>>(), speaker_count);
+        for (i, slot) in dst.iter_mut().enumerate() {
+            slot.write(if i < n { spk[i] } else { 0.0 });
         }
     })) {
         Ok(()) => SUB_ROOMDSP_OK,
@@ -372,7 +391,10 @@ pub unsafe extern "C" fn sub_roomdsp_error(handle: *const SubRoomDspHandle) -> *
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sub_roomdsp_core::{encode_srd1, HoaOrder, HrtfMode, MatrixKind, RoomPreset};
+    use std::mem::MaybeUninit;
+    use sub_roomdsp_core::{
+        encode_srd1, GfdnLineConfig, HoaOrder, HrtfMode, MatrixKind, RoomPreset,
+    };
 
     #[test]
     fn create_accepts_192k_and_rejects_overlap() {
@@ -447,6 +469,100 @@ mod tests {
                 sub_roomdsp_decode_hoa_binaural(h, hoa.as_ptr(), 9, &mut l, &mut r),
                 SUB_ROOMDSP_OK
             );
+            sub_roomdsp_destroy(h);
+        }
+    }
+
+    #[test]
+    fn process_and_vbap_write_uninitialized_outputs() {
+        let h = sub_roomdsp_create(48_000.0, 2);
+        assert!(!h.is_null());
+        unsafe {
+            let mut send = [0.0f32; 16];
+            send[0] = 1.0;
+            let mut left = [MaybeUninit::<f32>::uninit(); 16];
+            let mut right = [MaybeUninit::<f32>::uninit(); 16];
+            assert_eq!(
+                sub_roomdsp_process_block(
+                    h,
+                    send.as_ptr(),
+                    left.as_mut_ptr().cast::<f32>(),
+                    right.as_mut_ptr().cast::<f32>(),
+                    16
+                ),
+                SUB_ROOMDSP_OK
+            );
+            for i in 0..16 {
+                assert!(left[i].assume_init().is_finite());
+                assert!(right[i].assume_init().is_finite());
+            }
+            let hoa = [1.0f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.866];
+            let mut spk = [MaybeUninit::<f32>::uninit(); 2];
+            assert_eq!(
+                sub_roomdsp_decode_hoa_vbap(h, hoa.as_ptr(), 9, spk.as_mut_ptr().cast::<f32>(), 2),
+                SUB_ROOMDSP_OK
+            );
+            assert!(spk[0].assume_init().is_finite());
+            assert!(spk[1].assume_init().is_finite());
+            sub_roomdsp_destroy(h);
+        }
+    }
+
+    fn hadamard_delays(n: usize) -> Vec<u32> {
+        let base = [
+            887u32, 941, 1009, 1069, 1129, 1193, 1259, 1327, 1399, 1471, 1543, 1613, 1693, 1777,
+            1861, 1949,
+        ];
+        base[..n].to_vec()
+    }
+
+    fn load_ok(h: *mut SubRoomDspHandle, preset: &RoomPreset) {
+        let bytes = encode_srd1(preset).unwrap();
+        unsafe {
+            assert_eq!(
+                sub_roomdsp_load_srd1(h, bytes.as_ptr(), bytes.len()),
+                SUB_ROOMDSP_OK,
+                "load failed: {}",
+                std::ffi::CStr::from_ptr(sub_roomdsp_error(h))
+                    .to_str()
+                    .unwrap_or("?")
+            );
+        }
+    }
+
+    #[test]
+    fn load_srd1_accepts_hadamard_and_long_delays() {
+        let h = sub_roomdsp_create(48_000.0, 2);
+        assert!(!h.is_null());
+        for n in [4usize, 8, 16] {
+            let preset = RoomPreset {
+                hoa_order: HoaOrder::Order2,
+                matrix_kind: MatrixKind::Hadamard,
+                gfdn: Some(GfdnLineConfig {
+                    delays_samples: hadamard_delays(n),
+                    group_ids: vec![0; n],
+                    abs_bands: [0.2, 0.3, 0.4],
+                    group_rt60_s: vec![1.2],
+                    coupling: 0.3,
+                }),
+                ..RoomPreset::default()
+            };
+            load_ok(h, &preset);
+        }
+        let long = RoomPreset {
+            hoa_order: HoaOrder::Order2,
+            matrix_kind: MatrixKind::HouseholderCoupled,
+            gfdn: Some(GfdnLineConfig {
+                delays_samples: vec![48_000; 12],
+                group_ids: vec![0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1],
+                abs_bands: [0.2, 0.3, 0.4],
+                group_rt60_s: vec![1.2, 2.0],
+                coupling: 0.3,
+            }),
+            ..RoomPreset::default()
+        };
+        load_ok(h, &long);
+        unsafe {
             sub_roomdsp_destroy(h);
         }
     }

@@ -9,6 +9,8 @@ use crate::{
     MAX_SAMPLE_RATE_HZ, MIN_SAMPLE_RATE_HZ,
 };
 
+const MAGLS_ITERS: usize = 12;
+
 fn fft_radix2(re: &mut [f32], im: &mut [f32], inverse: bool) {
     let n = re.len();
     debug_assert!(n.is_power_of_two() && im.len() == n);
@@ -78,15 +80,38 @@ fn fibonacci_dirs(count: usize) -> Vec<[f32; 3]> {
 fn woodworth_hrtf(dir: [f32; 3], sample_rate_hz: f32, taps: usize) -> (Vec<f32>, Vec<f32>) {
     let mut left = vec![0.0f32; taps];
     let mut right = vec![0.0f32; taps];
+    // Ambisonic +Y is left. A left source makes the left ear ipsilateral (earlier).
     let sin_lat = dir[1].clamp(-1.0, 1.0);
     let itd_s =
         (DEFAULT_HEAD_RADIUS_M / DEFAULT_SPEED_OF_SOUND_MPS) * (sin_lat + libm::asinf(sin_lat));
-    let itd = itd_s * sample_rate_hz;
-    let base = 4.0f32;
-    let dl = (base + 0.5 * itd).clamp(1.0, (taps - 2) as f32);
-    let dr = (base - 0.5 * itd).clamp(1.0, (taps - 2) as f32);
-    let shadow_l = (sin_lat.max(0.0) * 0.45).clamp(0.0, 0.65);
-    let shadow_r = ((-sin_lat).max(0.0) * 0.45).clamp(0.0, 0.65);
+    let mut itd = itd_s * sample_rate_hz;
+    let max_span = ((taps.saturating_sub(3)) as f32).max(0.0);
+    if itd.abs() > max_span && max_span > 0.0 {
+        itd *= max_span / itd.abs();
+    }
+    let half = 0.5 * itd;
+    let base = (1.0 + half.abs()).max(4.0);
+    let max_delay = ((taps.saturating_sub(2)) as f32).max(1.0);
+    let mut dl = base - half;
+    let mut dr = base + half;
+    let peak = dl.max(dr);
+    if peak > max_delay {
+        let shift = peak - max_delay;
+        dl -= shift;
+        dr -= shift;
+    }
+    if dl < 1.0 {
+        let shift = 1.0 - dl;
+        dl += shift;
+        dr += shift;
+    }
+    if dr < 1.0 {
+        let shift = 1.0 - dr;
+        dl += shift;
+        dr += shift;
+    }
+    let shadow_l = ((-sin_lat).max(0.0) * 0.45).clamp(0.0, 0.65);
+    let shadow_r = (sin_lat.max(0.0) * 0.45).clamp(0.0, 0.65);
     let gl = 0.68 + 0.22 * dir[0] + 0.18 * dir[1];
     let gr = 0.68 + 0.22 * dir[0] - 0.18 * dir[1];
     let write_frac = |buf: &mut [f32], delay: f32, gain: f32| {
@@ -102,6 +127,53 @@ fn woodworth_hrtf(dir: [f32; 3], sample_rate_hz: f32, taps: usize) -> (Vec<f32>,
     write_frac(&mut left, dl, gl * (1.0 - 0.35 * shadow_l));
     write_frac(&mut right, dr, gr * (1.0 - 0.35 * shadow_r));
     (left, right)
+}
+
+fn project_ls(
+    sh_basis: &[f32],
+    dirs: usize,
+    ch: usize,
+    tgt_re: &[f32],
+    tgt_im: &[f32],
+    out_re: &mut [f32],
+    out_im: &mut [f32],
+) {
+    for c in 0..ch {
+        let mut num_re = 0.0f32;
+        let mut num_im = 0.0f32;
+        let mut den = 1e-6f32;
+        for d in 0..dirs {
+            let y = sh_basis[d * ch + c];
+            num_re += y * tgt_re[d];
+            num_im += y * tgt_im[d];
+            den += y * y;
+        }
+        let inv = 1.0 / den;
+        out_re[c] = num_re * inv;
+        out_im[c] = num_im * inv;
+    }
+}
+
+fn reconstruct(
+    sh_basis: &[f32],
+    dirs: usize,
+    ch: usize,
+    coeff_re: &[f32],
+    coeff_im: &[f32],
+    out_re: &mut [f32],
+    out_im: &mut [f32],
+) {
+    for d in 0..dirs {
+        let mut re = 0.0f32;
+        let mut im = 0.0f32;
+        for c in 0..ch {
+            let y = sh_basis[d * ch + c];
+            re += y * coeff_re[c];
+            im += y * coeff_im[c];
+        }
+        out_re[d] = re;
+        out_im[d] = im;
+    }
 }
 
 /// Bake planar `[ch][ear][taps]` Masked-MagLS FIR coefficients from a Woodworth HRTF grid.
@@ -157,48 +229,128 @@ pub fn bake_masked_magls_fir(
     let mut coeff_l_im = vec![0.0f32; ch * taps];
     let mut coeff_r_re = vec![0.0f32; ch * taps];
     let mut coeff_r_im = vec![0.0f32; ch * taps];
+    let n_dirs = dirs.len();
+    let mut tgt_l_re = vec![0.0f32; n_dirs];
+    let mut tgt_l_im = vec![0.0f32; n_dirs];
+    let mut tgt_r_re = vec![0.0f32; n_dirs];
+    let mut tgt_r_im = vec![0.0f32; n_dirs];
+    let mut hat_re = vec![0.0f32; n_dirs];
+    let mut hat_im = vec![0.0f32; n_dirs];
+    let mut bin_l_re = vec![0.0f32; ch];
+    let mut bin_l_im = vec![0.0f32; ch];
+    let mut bin_r_re = vec![0.0f32; ch];
+    let mut bin_r_im = vec![0.0f32; ch];
 
     for b in 0..bins {
-        let use_mask = b >= crossover_bin;
-        for c in 0..ch {
-            let mut num_l_re = 0.0f32;
-            let mut num_l_im = 0.0f32;
-            let mut num_r_re = 0.0f32;
-            let mut num_r_im = 0.0f32;
-            let mut den = 1e-6f32;
-            for d in 0..dirs.len() {
-                let y = sh_basis[d * ch + c];
-                let w = 1.0;
-                let ml = mag_l[d * bins + b];
-                let mr = mag_r[d * bins + b];
-                let (pl_re, pl_im) = if use_mask {
-                    (ml, 0.0)
-                } else {
-                    let p = phase_l[d * bins + b];
-                    (ml * libm::cosf(p), ml * libm::sinf(p))
-                };
-                let (pr_re, pr_im) = if use_mask {
-                    (mr, 0.0)
-                } else {
-                    let p = phase_r[d * bins + b];
-                    (mr * libm::cosf(p), mr * libm::sinf(p))
-                };
-                num_l_re += w * y * pl_re;
-                num_l_im += w * y * pl_im;
-                num_r_re += w * y * pr_re;
-                num_r_im += w * y * pr_im;
-                den += w * y * y;
+        let use_magls = b >= crossover_bin;
+        for d in 0..n_dirs {
+            let ml = mag_l[d * bins + b];
+            let mr = mag_r[d * bins + b];
+            let pl = phase_l[d * bins + b];
+            let pr = phase_r[d * bins + b];
+            tgt_l_re[d] = ml * libm::cosf(pl);
+            tgt_l_im[d] = ml * libm::sinf(pl);
+            tgt_r_re[d] = mr * libm::cosf(pr);
+            tgt_r_im[d] = mr * libm::sinf(pr);
+        }
+        project_ls(
+            &sh_basis,
+            n_dirs,
+            ch,
+            &tgt_l_re,
+            &tgt_l_im,
+            &mut bin_l_re,
+            &mut bin_l_im,
+        );
+        project_ls(
+            &sh_basis,
+            n_dirs,
+            ch,
+            &tgt_r_re,
+            &tgt_r_im,
+            &mut bin_r_re,
+            &mut bin_r_im,
+        );
+        if use_magls {
+            for _ in 0..MAGLS_ITERS {
+                reconstruct(
+                    &sh_basis,
+                    n_dirs,
+                    ch,
+                    &bin_l_re,
+                    &bin_l_im,
+                    &mut hat_re,
+                    &mut hat_im,
+                );
+                for d in 0..n_dirs {
+                    let mag = mag_l[d * bins + b];
+                    let (pr, pi) = {
+                        let nrm = libm::sqrtf(hat_re[d] * hat_re[d] + hat_im[d] * hat_im[d]);
+                        if nrm > 1e-12 {
+                            (hat_re[d] / nrm, hat_im[d] / nrm)
+                        } else {
+                            (1.0, 0.0)
+                        }
+                    };
+                    tgt_l_re[d] = mag * pr;
+                    tgt_l_im[d] = mag * pi;
+                }
+                reconstruct(
+                    &sh_basis,
+                    n_dirs,
+                    ch,
+                    &bin_r_re,
+                    &bin_r_im,
+                    &mut hat_re,
+                    &mut hat_im,
+                );
+                for d in 0..n_dirs {
+                    let mag = mag_r[d * bins + b];
+                    let nrm = libm::sqrtf(hat_re[d] * hat_re[d] + hat_im[d] * hat_im[d]);
+                    let (pr, pi) = if nrm > 1e-12 {
+                        (hat_re[d] / nrm, hat_im[d] / nrm)
+                    } else {
+                        (1.0, 0.0)
+                    };
+                    tgt_r_re[d] = mag * pr;
+                    tgt_r_im[d] = mag * pi;
+                }
+                project_ls(
+                    &sh_basis,
+                    n_dirs,
+                    ch,
+                    &tgt_l_re,
+                    &tgt_l_im,
+                    &mut bin_l_re,
+                    &mut bin_l_im,
+                );
+                project_ls(
+                    &sh_basis,
+                    n_dirs,
+                    ch,
+                    &tgt_r_re,
+                    &tgt_r_im,
+                    &mut bin_r_re,
+                    &mut bin_r_im,
+                );
             }
-            let inv = 1.0 / den;
-            coeff_l_re[c * taps + b] = num_l_re * inv;
-            coeff_l_im[c * taps + b] = num_l_im * inv;
-            coeff_r_re[c * taps + b] = num_r_re * inv;
-            coeff_r_im[c * taps + b] = num_r_im * inv;
+        }
+        if b == 0 || b == taps - b {
+            for c in 0..ch {
+                bin_l_im[c] = 0.0;
+                bin_r_im[c] = 0.0;
+            }
+        }
+        for c in 0..ch {
+            coeff_l_re[c * taps + b] = bin_l_re[c];
+            coeff_l_im[c * taps + b] = bin_l_im[c];
+            coeff_r_re[c * taps + b] = bin_r_re[c];
+            coeff_r_im[c * taps + b] = bin_r_im[c];
             if b > 0 && b < taps - b {
-                coeff_l_re[c * taps + (taps - b)] = coeff_l_re[c * taps + b];
-                coeff_l_im[c * taps + (taps - b)] = -coeff_l_im[c * taps + b];
-                coeff_r_re[c * taps + (taps - b)] = coeff_r_re[c * taps + b];
-                coeff_r_im[c * taps + (taps - b)] = -coeff_r_im[c * taps + b];
+                coeff_l_re[c * taps + (taps - b)] = bin_l_re[c];
+                coeff_l_im[c * taps + (taps - b)] = -bin_l_im[c];
+                coeff_r_re[c * taps + (taps - b)] = bin_r_re[c];
+                coeff_r_im[c * taps + (taps - b)] = -bin_r_im[c];
             }
         }
     }
@@ -222,4 +374,142 @@ pub fn bake_masked_magls_fir(
         return Err(RoomError::NonFiniteValue);
     }
     Ok(fir)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn onset(ir: &[f32]) -> usize {
+        let peak = ir.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        let thr = peak * 0.2;
+        ir.iter()
+            .position(|v| v.abs() >= thr)
+            .unwrap_or(ir.len().saturating_sub(1))
+    }
+
+    fn xcorr_lag(a: &[f32], b: &[f32]) -> i32 {
+        let n = a.len().min(b.len()) as i32;
+        let mut best = 0i32;
+        let mut best_v = f32::NEG_INFINITY;
+        for lag in -n + 1..n {
+            let mut acc = 0.0f32;
+            for i in 0..n {
+                let j = i + lag;
+                if j >= 0 && j < n {
+                    acc += a[i as usize] * b[j as usize];
+                }
+            }
+            if acc > best_v {
+                best_v = acc;
+                best = lag;
+            }
+        }
+        best
+    }
+
+    #[test]
+    fn woodworth_left_source_arrives_first_at_left_ear() {
+        let taps = 128usize;
+        let sr = 48_000.0f32;
+        let (left, right) = woodworth_hrtf([0.0, 1.0, 0.0], sr, taps);
+        assert!(
+            onset(&left) < onset(&right),
+            "left onset {} right onset {}",
+            onset(&left),
+            onset(&right)
+        );
+        let (left_r, right_r) = woodworth_hrtf([0.0, -1.0, 0.0], sr, taps);
+        assert!(
+            onset(&right_r) < onset(&left_r),
+            "right-source right onset {} left onset {}",
+            onset(&right_r),
+            onset(&left_r)
+        );
+    }
+
+    #[test]
+    fn woodworth_itd_matches_formula_without_premature_clip() {
+        let taps = 128usize;
+        let sr = 48_000.0f32;
+        let (left, right) = woodworth_hrtf([0.0, 1.0, 0.0], sr, taps);
+        let itd_s = (DEFAULT_HEAD_RADIUS_M / DEFAULT_SPEED_OF_SOUND_MPS) * (1.0 + libm::asinf(1.0));
+        let expect = itd_s * sr;
+        let lag = xcorr_lag(&left, &right) as f32;
+        assert!(
+            (lag - expect).abs() < 1.5,
+            "ITD lag {lag} expected {expect}"
+        );
+        let peak_l = left
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.abs().partial_cmp(&b.1.abs()).unwrap())
+            .unwrap()
+            .0;
+        let peak_r = right
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.abs().partial_cmp(&b.1.abs()).unwrap())
+            .unwrap()
+            .0;
+        assert!(
+            peak_l >= 1 && peak_r + 1 < taps,
+            "peaks clipped {peak_l} {peak_r}"
+        );
+        assert!(((peak_r as f32) - (peak_l as f32) - expect).abs() < 1.5);
+    }
+
+    #[test]
+    fn magls_high_frequency_magnitude_fit() {
+        let order = HoaOrder::Order2;
+        let taps = 64usize;
+        let sr = 48_000.0f32;
+        let crossover = 1_500.0f32;
+        let fir = bake_masked_magls_fir(order, taps, sr, crossover).unwrap();
+        let ch = order.channels();
+        let dirs = [
+            [0.0, 1.0, 0.0],
+            [0.0, -1.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0],
+        ];
+        let bins = taps / 2 + 1;
+        let crossover_bin = libm::roundf((crossover / sr) * (taps as f32)) as usize;
+        let mut err_acc = 0.0f32;
+        let mut ref_acc = 0.0f32;
+        for dir in dirs {
+            let w = hoa_weights::<16>(order, dir);
+            let mut ir_l = vec![0.0f32; taps];
+            let mut ir_r = vec![0.0f32; taps];
+            for c in 0..ch {
+                for k in 0..taps {
+                    ir_l[k] += w[c] * fir[(c * 2) * taps + k];
+                    ir_r[k] += w[c] * fir[(c * 2 + 1) * taps + k];
+                }
+            }
+            let mut re_l = ir_l;
+            let mut im_l = vec![0.0f32; taps];
+            let mut re_r = ir_r;
+            let mut im_r = vec![0.0f32; taps];
+            fft_radix2(&mut re_l, &mut im_l, false);
+            fft_radix2(&mut re_r, &mut im_r, false);
+            let (hl, hr) = woodworth_hrtf(dir, sr, taps);
+            let mut tre_l = hl;
+            let mut tim_l = vec![0.0f32; taps];
+            let mut tre_r = hr;
+            let mut tim_r = vec![0.0f32; taps];
+            fft_radix2(&mut tre_l, &mut tim_l, false);
+            fft_radix2(&mut tre_r, &mut tim_r, false);
+            for b in crossover_bin..bins {
+                let ml = libm::sqrtf(re_l[b] * re_l[b] + im_l[b] * im_l[b]);
+                let mr = libm::sqrtf(re_r[b] * re_r[b] + im_r[b] * im_r[b]);
+                let tl = libm::sqrtf(tre_l[b] * tre_l[b] + tim_l[b] * tim_l[b]);
+                let tr = libm::sqrtf(tre_r[b] * tre_r[b] + tim_r[b] * tim_r[b]);
+                err_acc += (ml - tl).abs() + (mr - tr).abs();
+                ref_acc += tl + tr;
+            }
+        }
+        let rel = err_acc / ref_acc.max(1e-6);
+        assert!(rel < 0.45, "HF magnitude relative error {rel}");
+    }
 }

@@ -149,4 +149,48 @@ fn gpu_arir_matches_cpu_when_adapter_present() {
         .unwrap_err(),
         sub_roomdsp_wgpu::WgpuError::InvalidInput
     );
+
+    let extreme = [ImageSourceTap {
+        dist_m: f32::MAX,
+        amb_dir: [1.0, 0.0, 0.0],
+        reflection_gain: 0.5,
+    }];
+    let baked = sub_roomdsp_wgpu::bake_arir_gpu(
+        &ctx,
+        &mut ws,
+        HoaOrder::Order1,
+        48_000.0,
+        343.0,
+        &extreme,
+        64,
+    )
+    .expect("extreme finite distance must not overflow");
+    assert_eq!(baked.len(), HoaOrder::Order1.channels() * 64);
+    assert!(baked.iter().all(|v| v.is_finite()));
+
+    let limits = ctx.device.limits();
+    let max_src = (u64::from(limits.max_storage_buffer_binding_size) / 32).saturating_add(1);
+    if max_src > 0 && max_src < 8_000_000 {
+        let huge = vec![
+            ImageSourceTap {
+                dist_m: 1.0,
+                amb_dir: [1.0, 0.0, 0.0],
+                reflection_gain: 0.1,
+            };
+            max_src as usize
+        ];
+        assert_eq!(
+            sub_roomdsp_wgpu::bake_arir_gpu(
+                &ctx,
+                &mut ws,
+                HoaOrder::Order1,
+                48_000.0,
+                343.0,
+                &huge,
+                16,
+            )
+            .unwrap_err(),
+            sub_roomdsp_wgpu::WgpuError::InvalidInput
+        );
+    }
 }

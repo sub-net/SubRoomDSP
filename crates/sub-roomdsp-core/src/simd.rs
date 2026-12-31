@@ -11,21 +11,59 @@
 //! Float reductions keep left-to-right scalar order so results stay bit-exact
 //! versus the scalar reference (no FMA contraction).
 
+/// Cached x86 SIMD ISA level: 2=SSE2, 3=AVX2, 4=AVX-512F.
+#[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
+#[inline]
+fn x86_isa_level() -> u8 {
+    #[cfg(feature = "std")]
+    {
+        use core::sync::atomic::{AtomicU8, Ordering};
+        static LEVEL: AtomicU8 = AtomicU8::new(0);
+        let cached = LEVEL.load(Ordering::Relaxed);
+        if cached != 0 {
+            return cached;
+        }
+        let detected = if has_avx512f() {
+            4
+        } else if has_avx2() {
+            3
+        } else {
+            2
+        };
+        LEVEL.store(detected, Ordering::Relaxed);
+        detected
+    }
+    #[cfg(not(feature = "std"))]
+    {
+        if has_avx512f() {
+            4
+        } else if has_avx2() {
+            3
+        } else {
+            2
+        }
+    }
+}
+
 /// Element-wise dot product matching strict left-to-right scalar accumulation order.
 #[inline]
 pub fn dot_product(a: &[f32], b: &[f32]) -> f32 {
     #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
     {
-        if has_avx512f() {
-            // SAFETY: `has_avx512f()` verified AVX-512F support on this CPU.
-            return unsafe { x86::dot_product_avx512(a, b) };
+        match x86_isa_level() {
+            4 => {
+                // SAFETY: cached ISA level verified AVX-512F support on this CPU.
+                unsafe { x86::dot_product_avx512(a, b) }
+            }
+            3 => {
+                // SAFETY: cached ISA level verified AVX2 support on this CPU.
+                unsafe { x86::dot_product_avx2(a, b) }
+            }
+            _ => {
+                // SAFETY: `target_feature = "sse2"` is enabled at compile time.
+                unsafe { x86::dot_product_sse2(a, b) }
+            }
         }
-        if has_avx2() {
-            // SAFETY: `has_avx2()` verified AVX2 support on this CPU.
-            return unsafe { x86::dot_product_avx2(a, b) };
-        }
-        // SAFETY: `target_feature = "sse2"` is enabled at compile time.
-        unsafe { x86::dot_product_sse2(a, b) }
     }
     #[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))]
     {
@@ -51,8 +89,8 @@ pub fn dot_product(a: &[f32], b: &[f32]) -> f32 {
 pub fn dot_product_stereo(hist: &[f32], fir_l: &[f32], fir_r: &[f32]) -> (f32, f32) {
     #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
     {
-        if has_avx2() {
-            // SAFETY: `has_avx2()` verified AVX2 support on this CPU.
+        if x86_isa_level() >= 3 {
+            // SAFETY: cached ISA level verified AVX2 support on this CPU.
             return unsafe { x86::dot_product_stereo_avx2(hist, fir_l, fir_r) };
         }
         // SAFETY: `target_feature = "sse2"` is enabled at compile time.
@@ -82,18 +120,20 @@ pub fn dot_product_stereo(hist: &[f32], fir_l: &[f32], fir_r: &[f32]) -> (f32, f
 pub fn axpy_in_place(dst: &mut [f32], weights: &[f32], scale: f32) {
     #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
     {
-        if has_avx512f() {
-            // SAFETY: `has_avx512f()` verified AVX-512F support on this CPU.
-            unsafe { x86::axpy_avx512(dst, weights, scale) };
-            return;
+        match x86_isa_level() {
+            4 => {
+                // SAFETY: cached ISA level verified AVX-512F support on this CPU.
+                unsafe { x86::axpy_avx512(dst, weights, scale) };
+            }
+            3 => {
+                // SAFETY: cached ISA level verified AVX2 support on this CPU.
+                unsafe { x86::axpy_avx2(dst, weights, scale) };
+            }
+            _ => {
+                // SAFETY: `target_feature = "sse2"` is enabled at compile time.
+                unsafe { x86::axpy_sse2(dst, weights, scale) };
+            }
         }
-        if has_avx2() {
-            // SAFETY: `has_avx2()` verified AVX2 support on this CPU.
-            unsafe { x86::axpy_avx2(dst, weights, scale) };
-            return;
-        }
-        // SAFETY: `target_feature = "sse2"` is enabled at compile time.
-        unsafe { x86::axpy_sse2(dst, weights, scale) };
     }
     #[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))]
     {
@@ -158,8 +198,8 @@ pub fn shape_delay_lines(
         .min(out.len());
     #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
     {
-        if has_avx2() {
-            // SAFETY: `has_avx2()` verified AVX2 support on this CPU.
+        if x86_isa_level() >= 3 {
+            // SAFETY: cached ISA level verified AVX2 support on this CPU.
             unsafe {
                 x86::shape_delay_lines_avx2(
                     &samples[..n],
@@ -245,16 +285,12 @@ pub fn crc32c_update(initial: u32, data: &[u8], table: &[u32; 256]) -> u32 {
 pub fn simd_backend_name() -> &'static str {
     #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
     {
-        if has_avx512f() {
-            "avx512"
-        } else if has_avx2() {
-            "avx2"
-        } else if has_sse42() {
-            "sse4.2"
-        } else if has_sse41() {
-            "sse4.1"
-        } else {
-            "sse2"
+        match x86_isa_level() {
+            4 => "avx512",
+            3 => "avx2",
+            _ if has_sse42() => "sse4.2",
+            _ if has_sse41() => "sse4.1",
+            _ => "sse2",
         }
     }
     #[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))]
@@ -486,7 +522,7 @@ fn has_sse41() -> bool {
     }
 }
 
-#[cfg(all(feature = "simd", target_arch = "x86_64"))]
+#[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
 mod x86 {
     use core::arch::x86_64::*;
 
@@ -553,7 +589,6 @@ mod x86 {
     }
 
     #[target_feature(enable = "avx512f")]
-    #[allow(clippy::incompatible_msrv)]
     pub(super) unsafe fn dot_product_avx512(a: &[f32], b: &[f32]) -> f32 {
         let n = a.len().min(b.len());
         let mut acc = 0.0f32;
@@ -602,7 +637,9 @@ mod x86 {
         fir_l: &[f32],
         fir_r: &[f32],
     ) -> (f32, f32) {
-        let n = hist.len().min(fir_l.len()).min(fir_r.len());
+        let n_l = hist.len().min(fir_l.len());
+        let n_r = hist.len().min(fir_r.len());
+        let n = n_l.min(n_r);
         let mut acc_l = 0.0f32;
         let mut acc_r = 0.0f32;
         let mut i = 0usize;
@@ -622,6 +659,15 @@ mod x86 {
             acc_r += hist[i] * fir_r[i];
             i += 1;
         }
+        while i < n_l {
+            acc_l += hist[i] * fir_l[i];
+            i += 1;
+        }
+        let mut j = n;
+        while j < n_r {
+            acc_r += hist[j] * fir_r[j];
+            j += 1;
+        }
         (acc_l, acc_r)
     }
 
@@ -631,7 +677,9 @@ mod x86 {
         fir_l: &[f32],
         fir_r: &[f32],
     ) -> (f32, f32) {
-        let n = hist.len().min(fir_l.len()).min(fir_r.len());
+        let n_l = hist.len().min(fir_l.len());
+        let n_r = hist.len().min(fir_r.len());
+        let n = n_l.min(n_r);
         let mut acc_l = 0.0f32;
         let mut acc_r = 0.0f32;
         let mut i = 0usize;
@@ -665,6 +713,15 @@ mod x86 {
             acc_l += hist[i] * fir_l[i];
             acc_r += hist[i] * fir_r[i];
             i += 1;
+        }
+        while i < n_l {
+            acc_l += hist[i] * fir_l[i];
+            i += 1;
+        }
+        let mut j = n;
+        while j < n_r {
+            acc_r += hist[j] * fir_r[j];
+            j += 1;
         }
         (acc_l, acc_r)
     }
@@ -717,7 +774,6 @@ mod x86 {
     }
 
     #[target_feature(enable = "avx512f")]
-    #[allow(clippy::incompatible_msrv)]
     pub(super) unsafe fn axpy_avx512(dst: &mut [f32], weights: &[f32], scale: f32) {
         let n = dst.len().min(weights.len());
         let vs = _mm512_set1_ps(scale);
@@ -933,7 +989,9 @@ mod neon {
         fir_l: &[f32],
         fir_r: &[f32],
     ) -> (f32, f32) {
-        let n = hist.len().min(fir_l.len()).min(fir_r.len());
+        let n_l = hist.len().min(fir_l.len());
+        let n_r = hist.len().min(fir_r.len());
+        let n = n_l.min(n_r);
         let mut acc_l = 0.0f32;
         let mut acc_r = 0.0f32;
         let mut i = 0usize;
@@ -950,6 +1008,15 @@ mod neon {
             acc_l += hist[i] * fir_l[i];
             acc_r += hist[i] * fir_r[i];
             i += 1;
+        }
+        while i < n_l {
+            acc_l += hist[i] * fir_l[i];
+            i += 1;
+        }
+        let mut j = n;
+        while j < n_r {
+            acc_r += hist[j] * fir_r[j];
+            j += 1;
         }
         (acc_l, acc_r)
     }

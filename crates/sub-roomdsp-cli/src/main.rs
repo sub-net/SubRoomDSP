@@ -5,10 +5,10 @@ use std::fs;
 use std::time::Instant;
 
 use sub_roomdsp_core::{
-    apply_room_preset, bake_masked_magls_fir, compute_rt60_edc, decode_srd1, encode_srd1,
+    apply_runtime_preset, bake_masked_magls_fir, compute_rt60_edc, decode_srd1, encode_srd1,
     parse_srd1_header, CoupledGfdn, EarlyReflectionTap, ErTapConfig, GfdnLineConfig, HoaDecoder,
-    HoaOrder, HrtfMode, MatrixKind, ReverbSceneParams, RoomPreset, DEFAULT_DELAYS_12_48K,
-    MAX_ENGINE_DELAY_BUF, MAX_HRTF_TAPS,
+    HoaOrder, HrtfMode, MatrixKind, ReverbSceneParams, RoomPreset, RuntimeGfdn,
+    DEFAULT_DELAYS_12_48K, MAX_HRTF_TAPS,
 };
 
 fn usage() -> ! {
@@ -219,7 +219,7 @@ fn run_extra_benches(json: bool) {
         887, 941, 1009, 1069, 1129, 1193, 1259, 1327, 1399, 1471, 1543, 1613, 1693, 1777, 1861,
         1949,
     ];
-    let cases: [(&str, f64, f32); 7] = [
+    let cases: [(&str, f64, f32, f32); 7] = [
         {
             let (ms, sink) = bench_gfdn_decode::<12, 24_000, 9, 64>(
                 48_000.0,
@@ -229,7 +229,7 @@ fn run_extra_benches(json: bool) {
                 Some(64),
                 false,
             );
-            ("gfdn12+hoa2_fir64", ms, sink)
+            ("gfdn12+hoa2_fir64", ms, sink, 48_000.0)
         },
         {
             let (ms, sink) = bench_gfdn_decode::<12, 24_000, 9, 256>(
@@ -240,7 +240,7 @@ fn run_extra_benches(json: bool) {
                 Some(256),
                 false,
             );
-            ("gfdn12+hoa2_fir256", ms, sink)
+            ("gfdn12+hoa2_fir256", ms, sink, 48_000.0)
         },
         {
             let (ms, sink) = bench_gfdn_decode::<12, 24_000, 16, 64>(
@@ -251,7 +251,7 @@ fn run_extra_benches(json: bool) {
                 None,
                 false,
             );
-            ("gfdn12+hoa3_analytical", ms, sink)
+            ("gfdn12+hoa3_analytical", ms, sink, 48_000.0)
         },
         {
             let (ms, sink) = bench_gfdn_decode::<16, 30_000, 9, 64>(
@@ -262,7 +262,7 @@ fn run_extra_benches(json: bool) {
                 None,
                 false,
             );
-            ("hadamard16+hoa2_analytical", ms, sink)
+            ("hadamard16+hoa2_analytical", ms, sink, 48_000.0)
         },
         {
             let (ms, sink) = bench_gfdn_decode::<12, 24_000, 9, 64>(
@@ -273,7 +273,7 @@ fn run_extra_benches(json: bool) {
                 None,
                 true,
             );
-            ("customortho12+hoa2_analytical", ms, sink)
+            ("customortho12+hoa2_analytical", ms, sink, 48_000.0)
         },
         {
             let (ms, sink) = bench_gfdn_decode::<12, 24_000, 9, 64>(
@@ -284,7 +284,7 @@ fn run_extra_benches(json: bool) {
                 None,
                 false,
             );
-            ("gfdn12+hoa2_analytical_48k", ms, sink)
+            ("gfdn12+hoa2_analytical_48k", ms, sink, 48_000.0)
         },
         {
             let mut d96 = [0usize; 12];
@@ -298,11 +298,11 @@ fn run_extra_benches(json: bool) {
                 None,
                 false,
             );
-            ("gfdn12+hoa2_analytical_96k", ms, sink)
+            ("gfdn12+hoa2_analytical_96k", ms, sink, 96_000.0)
         },
     ];
-    for (name, ms, sink) in cases {
-        let block_ms_audio = 256.0 / 48_000.0 * 1000.0;
+    for (name, ms, sink, sr) in cases {
+        let block_ms_audio = 256.0 / (sr as f64) * 1000.0;
         let rt = block_ms_audio / ms.max(1e-6);
         print_bench(json, name, ms, rt, sink);
     }
@@ -481,7 +481,7 @@ fn main() {
                 usage();
             }
             let mut sr = 48_000.0f32;
-            let mut gfdn = Box::new(CoupledGfdn::<12, MAX_ENGINE_DELAY_BUF>::new());
+            let mut gfdn = RuntimeGfdn::new(12).unwrap();
             gfdn.configure(sr, &DEFAULT_DELAYS_12_48K, MatrixKind::HouseholderCoupled)
                 .unwrap();
             let mut dec =
@@ -500,7 +500,7 @@ fn main() {
                 let bytes = fs::read(pp).expect("read preset");
                 let preset = decode_srd1(&bytes).expect("decode preset");
                 sr = preset.ref_sample_rate as f32;
-                apply_room_preset(&mut gfdn, &mut dec, &preset, sr).expect("apply preset");
+                apply_runtime_preset(&mut gfdn, &mut dec, &preset, sr).expect("apply preset");
             } else {
                 gfdn.set_params(&scene);
             }
