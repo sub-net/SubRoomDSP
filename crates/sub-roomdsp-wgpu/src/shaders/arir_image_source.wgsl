@@ -26,6 +26,8 @@ struct ImageSourceGpu {
 @group(0) @binding(0) var<uniform> params: ArirParams;
 @group(0) @binding(1) var<storage, read> sources: array<ImageSourceGpu>;
 @group(0) @binding(2) var<storage, read_write> out_arir: array<f32>;
+@group(0) @binding(3) var<storage, read> bucket_off: array<u32>;
+@group(0) @binding(4) var<storage, read> bucket_src: array<u32>;
 
 fn eval_sn3d(dx: f32, dy: f32, dz: f32, ch: u32) -> f32 {
     let x2 = dx * dx;
@@ -62,8 +64,10 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let ch = flat / params.frame_count;
     let frame = flat - ch * params.frame_count;
     var acc: f32 = 0.0;
-    for (var s: u32 = 0u; s < params.source_count; s = s + 1u) {
-        let src = sources[s];
+    let bucket_start = bucket_off[frame];
+    let bucket_end = bucket_off[frame + 1u];
+    for (var k: u32 = bucket_start; k < bucket_end; k = k + 1u) {
+        let src = sources[bucket_src[k]];
         let delay_f = (src.dist_m / params.speed_of_sound_mps) * params.sample_rate_hz;
         let idx = u32(floor(max(delay_f, 0.0)));
         let frac = delay_f - f32(idx);

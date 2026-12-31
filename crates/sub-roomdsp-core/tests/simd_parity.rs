@@ -1,0 +1,120 @@
+//! Scalar vs SIMD parity across sizes, unaligned tails, and CRC32C vectors.
+
+use sub_roomdsp_core::crc32c;
+use sub_roomdsp_core::simd::{
+    axpy_in_place, axpy_in_place_scalar, crc32c_update_scalar, dot_product, dot_product_scalar,
+    dot_product_stereo, dot_product_stereo_scalar, fwht_in_place, fwht_in_place_scalar, gemv,
+    shape_delay_lines, shape_delay_lines_scalar, simd_backend_name,
+};
+
+fn make_table() -> [u32; 256] {
+    let mut table = [0u32; 256];
+    for (i, slot) in table.iter_mut().enumerate() {
+        let mut crc = i as u32;
+        for _ in 0..8 {
+            if (crc & 1) != 0 {
+                crc = (crc >> 1) ^ 0x82F6_3B78;
+            } else {
+                crc >>= 1;
+            }
+        }
+        *slot = crc;
+    }
+    table
+}
+
+#[test]
+fn simd_backend_name_is_nonempty() {
+    assert!(!simd_backend_name().is_empty());
+}
+
+#[test]
+fn dot_axpy_stereo_parity_across_tails() {
+    for n in [0usize, 1, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33, 64, 67] {
+        let a: Vec<f32> = (0..n).map(|i| ((i as f32) * 0.173).sin()).collect();
+        let b: Vec<f32> = (0..n).map(|i| ((i as f32) * 0.291).cos()).collect();
+        let c: Vec<f32> = (0..n).map(|i| ((i as f32) * 0.117).sin()).collect();
+        assert_eq!(
+            dot_product(&a, &b).to_bits(),
+            dot_product_scalar(&a, &b).to_bits(),
+            "dot n={n}"
+        );
+        let (gl, gr) = dot_product_stereo(&a, &b, &c);
+        let (sl, sr) = dot_product_stereo_scalar(&a, &b, &c);
+        assert_eq!(gl.to_bits(), sl.to_bits(), "stereo L n={n}");
+        assert_eq!(gr.to_bits(), sr.to_bits(), "stereo R n={n}");
+
+        let mut dst_s: Vec<f32> = (0..n).map(|i| (i as f32) * -0.03).collect();
+        let mut dst_v = dst_s.clone();
+        axpy_in_place_scalar(&mut dst_s, &b, 0.417);
+        axpy_in_place(&mut dst_v, &b, 0.417);
+        for i in 0..n {
+            assert_eq!(dst_v[i].to_bits(), dst_s[i].to_bits(), "axpy n={n} i={i}");
+        }
+    }
+}
+
+#[test]
+fn unaligned_tail_slices_match_scalar() {
+    let mut raw_a = [0.0f32; 40];
+    let mut raw_b = [0.0f32; 40];
+    for i in 0..40 {
+        raw_a[i] = (i as f32) * 0.01 - 0.2;
+        raw_b[i] = 0.3 - (i as f32) * 0.007;
+    }
+    let a = &raw_a[1..38];
+    let b = &raw_b[1..38];
+    assert_eq!(
+        dot_product(a, b).to_bits(),
+        dot_product_scalar(a, b).to_bits()
+    );
+}
+
+#[test]
+fn fwht_and_gemv_and_shape_match_scalar() {
+    let mut a = [0.1f32, -0.2, 0.3, -0.4, 0.5, -0.6, 0.7, -0.8];
+    let mut b = a;
+    fwht_in_place(&mut a);
+    fwht_in_place_scalar(&mut b);
+    for i in 0..8 {
+        assert_eq!(a[i].to_bits(), b[i].to_bits(), "fwht {i}");
+    }
+
+    let mat = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+    let x = [0.2, -0.3, 0.4];
+    let mut out = [0.0f32; 3];
+    gemv(3, &mat, &x, &mut out);
+    assert!((out[0] - 0.2).abs() < 1e-6);
+    assert!((out[1] + 0.3).abs() < 1e-6);
+    assert!((out[2] - 0.4).abs() < 1e-6);
+
+    let samples = [0.2f32, -0.1, 0.05, 0.3, -0.4, 0.15, 0.0, 0.22, -0.07];
+    let mut low_s = [0.0f32; 9];
+    let mut lp_s = [0.0f32; 9];
+    let mut hp_s = [0.0f32; 9];
+    let mut out_s = [0.0f32; 9];
+    let mut low_v = low_s;
+    let mut lp_v = lp_s;
+    let mut hp_v = hp_s;
+    let mut out_v = out_s;
+    shape_delay_lines_scalar(
+        &samples, &mut low_s, &mut lp_s, &mut hp_s, 0.04, 0.3, 0.004, 0.8, 0.85, 0.7, &mut out_s,
+    );
+    shape_delay_lines(
+        &samples, &mut low_v, &mut lp_v, &mut hp_v, 0.04, 0.3, 0.004, 0.8, 0.85, 0.7, &mut out_v,
+    );
+    for i in 0..9 {
+        assert!((out_v[i] - out_s[i]).abs() < 1e-6, "shape {i}");
+    }
+}
+
+#[test]
+fn crc32c_matches_scalar_and_castagnoli() {
+    let table = make_table();
+    assert_eq!(crc32c(b"123456789"), 0xE306_9283);
+    for n in [0usize, 1, 7, 8, 9, 15, 16, 31, 64, 100] {
+        let data: Vec<u8> = (0..n).map(|i| (i * 17 + 3) as u8).collect();
+        let scalar = crc32c_update_scalar(0, &data, &table);
+        assert_eq!(crc32c(&data), scalar, "crc n={n}");
+    }
+}

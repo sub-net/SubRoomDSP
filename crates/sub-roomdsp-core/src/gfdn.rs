@@ -7,7 +7,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::hoa::{hoa_weights, HoaOrder};
-use crate::simd::{axpy_in_place, fwht_in_place};
+use crate::simd::{axpy_in_place, fwht_in_place, shape_delay_lines};
 use crate::{
     finite, min_gfdn_delay_samples, rescale_alpha, RoomError, DEFAULT_SPEED_OF_SOUND_MPS,
     LFO_MODULATION_S, MAX_DELAY_LINES, MAX_DELAY_SAMPLES, MAX_GROUPS, MAX_SAMPLE_RATE_HZ,
@@ -239,6 +239,8 @@ pub struct CoupledGfdn<const N: usize, const MAX_BUF: usize> {
     interp_mode: InterpMode,
     group_count: usize,
     group_ids: [u8; N],
+    group_counts: [usize; MAX_GROUPS],
+    group_members: [[u8; N]; MAX_GROUPS],
     #[cfg(not(feature = "alloc"))]
     delay_mem: [f32; MAX_BUF],
     #[cfg(feature = "alloc")]
@@ -306,6 +308,8 @@ impl<const N: usize, const MAX_BUF: usize> CoupledGfdn<N, MAX_BUF> {
             interp_mode: InterpMode::Linear,
             group_count: if N >= 8 { 2 } else { 1 },
             group_ids,
+            group_counts: [0; MAX_GROUPS],
+            group_members: [[0; N]; MAX_GROUPS],
             #[cfg(not(feature = "alloc"))]
             delay_mem: [0.0; MAX_BUF],
             #[cfg(feature = "alloc")]
@@ -443,6 +447,7 @@ impl<const N: usize, const MAX_BUF: usize> CoupledGfdn<N, MAX_BUF> {
         self.matrix_kind = matrix;
         self.group_count = group_count;
         self.group_ids = *group_ids;
+        self.rebuild_group_tables();
         self.modulation_samples = mod_samples;
         self.lfo_inc =
             [0.23, 0.31, 0.41, 0.53].map(|hz| core::f32::consts::TAU * hz / sample_rate_hz);
@@ -509,6 +514,19 @@ impl<const N: usize, const MAX_BUF: usize> CoupledGfdn<N, MAX_BUF> {
             let theta = golden * (i as f32);
             let dir = [libm::cosf(theta) * r, libm::sinf(theta) * r, z];
             *slot = hoa_weights::<16>(self.hoa_order, dir);
+        }
+    }
+
+    fn rebuild_group_tables(&mut self) {
+        self.group_counts = [0; MAX_GROUPS];
+        self.group_members = [[0; N]; MAX_GROUPS];
+        for i in 0..N {
+            let g = (self.group_ids[i] as usize).min(MAX_GROUPS - 1);
+            let slot = self.group_counts[g];
+            if slot < N {
+                self.group_members[g][slot] = i as u8;
+                self.group_counts[g] = slot + 1;
+            }
         }
     }
 
@@ -659,11 +677,12 @@ impl<const N: usize, const MAX_BUF: usize> CoupledGfdn<N, MAX_BUF> {
         let g_high = (1.0 - self.cur_hf_damp * 0.62).clamp(0.28, 1.0);
 
         let mut y = [0.0f32; N];
-        for (i, yi) in y.iter_mut().enumerate() {
+        let mut taps = [0.0f32; N];
+        for (i, tap) in taps.iter_mut().enumerate() {
             let base = self.offsets[i];
             let len = self.lengths[i];
             let idx = self.cursors[i];
-            let s = if self.lfo_enabled && Self::is_modulated_line(i) {
+            *tap = if self.lfo_enabled && Self::is_modulated_line(i) {
                 let lfo_idx = Self::lfo_slot(i);
                 let mut mod_tap = (self.delays[i] as f32)
                     + self.modulation_samples * libm::sinf(self.lfo_phase[lfo_idx]);
@@ -690,59 +709,53 @@ impl<const N: usize, const MAX_BUF: usize> CoupledGfdn<N, MAX_BUF> {
                 let ridx = if idx >= d { idx - d } else { idx + len - d };
                 self.delay_mem[base + ridx]
             };
-
-            // Complementary 3-band split: low + mid + high == s identically (0.00 dB ripple).
-            self.low_state[i] += (s - self.low_state[i]) * self.low_alpha;
-            self.lp_state[i] += (s - self.lp_state[i]) * self.high_alpha;
-            let low = self.low_state[i];
-            let mid = self.lp_state[i] - low;
-            let high = s - self.lp_state[i];
-            let shaped = low * g_low + mid * g_mid + high * g_high;
-            self.hp_state[i] += (shaped - self.hp_state[i]) * self.dc_alpha;
-            *yi = shaped - self.hp_state[i];
         }
+        shape_delay_lines(
+            &taps,
+            &mut self.low_state,
+            &mut self.lp_state,
+            &mut self.hp_state,
+            self.low_alpha,
+            self.high_alpha,
+            self.dc_alpha,
+            g_low,
+            g_mid,
+            g_high,
+            &mut y,
+        );
 
         // 3. Apply unitary/orthogonal feedback matrix.
         let mut mixed = [0.0f32; N];
         match self.matrix_kind {
             MatrixKind::HouseholderCoupled => {
                 let mut g_sum = [0.0f32; MAX_GROUPS];
-                let mut g_cnt = [0usize; MAX_GROUPS];
-                for i in 0..N {
-                    let g = self.group_ids[i] as usize;
-                    g_sum[g] += y[i];
-                    g_cnt[g] += 1;
+                for g in 0..self.group_count {
+                    let mut sum = 0.0f32;
+                    for m in 0..self.group_counts[g] {
+                        sum += y[self.group_members[g][m] as usize];
+                    }
+                    g_sum[g] = sum;
                 }
                 for i in 0..N {
                     let g = self.group_ids[i] as usize;
-                    let scale = 2.0 / (g_cnt[g].max(1) as f32);
+                    let scale = 2.0 / (self.group_counts[g].max(1) as f32);
                     mixed[i] = y[i] - g_sum[g] * scale;
                 }
-                // Couple adjacent group pairs via an orthogonal 2x2 Givens rotation.
                 let theta = (self.cur_coupling * 0.65).clamp(0.0, core::f32::consts::FRAC_PI_4);
                 let c_keep = libm::cosf(theta);
                 let c_cross = libm::sinf(theta);
                 let mut pair = 0usize;
                 while pair + 1 < self.group_count {
-                    let ga = pair as u8;
-                    let gb = (pair + 1) as u8;
-                    let mut ia = 0usize;
-                    let mut ib = 0usize;
-                    while ia < N && ib < N {
-                        while ia < N && self.group_ids[ia] != ga {
-                            ia += 1;
-                        }
-                        while ib < N && self.group_ids[ib] != gb {
-                            ib += 1;
-                        }
-                        if ia < N && ib < N {
-                            let ma = mixed[ia];
-                            let mb = mixed[ib];
-                            mixed[ia] = ma * c_keep + mb * c_cross;
-                            mixed[ib] = mb * c_keep - ma * c_cross;
-                            ia += 1;
-                            ib += 1;
-                        }
+                    let ga = pair;
+                    let gb = pair + 1;
+                    let n_pair = self.group_counts[ga].min(self.group_counts[gb]);
+                    for k in 0..n_pair {
+                        let ia = self.group_members[ga][k] as usize;
+                        let ib = self.group_members[gb][k] as usize;
+                        let ma = mixed[ia];
+                        let mb = mixed[ib];
+                        mixed[ia] = ma * c_keep + mb * c_cross;
+                        mixed[ib] = mb * c_keep - ma * c_cross;
                     }
                     pair += 2;
                 }
@@ -764,12 +777,8 @@ impl<const N: usize, const MAX_BUF: usize> CoupledGfdn<N, MAX_BUF> {
             }
             MatrixKind::CustomOrtho => {
                 if self.custom_matrix_active {
-                    for (i, dst) in mixed.iter_mut().enumerate() {
-                        let mut acc = 0.0f32;
-                        for (j, &yj) in y.iter().enumerate() {
-                            acc += self.custom_full[i][j] * yj;
-                        }
-                        *dst = acc;
+                    for i in 0..N {
+                        mixed[i] = crate::simd::dot_product(&self.custom_full[i], &y);
                     }
                 } else {
                     mixed = y;

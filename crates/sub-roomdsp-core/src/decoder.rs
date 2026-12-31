@@ -9,7 +9,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::hoa::{HoaOrder, SpeakerLayout};
-use crate::simd::dot_product;
+use crate::simd::dot_product_stereo;
 use crate::{
     finite, rescale_alpha, RoomError, DEFAULT_HEAD_RADIUS_M, DEFAULT_SPEED_OF_SOUND_MPS,
     MAX_SAMPLE_RATE_HZ, MAX_SPEAKERS, MIN_SAMPLE_RATE_HZ,
@@ -481,21 +481,23 @@ impl<const CH: usize, const MAX_TAPS: usize> HoaDecoder<CH, MAX_TAPS> {
             self.hist_row_mut(c)[cur] = x;
             let tail_len = taps - 1 - cur;
             let (l_part, r_part) = if tail_len == 0 {
-                (
-                    dot_product(&self.hist_row(c)[..taps], &self.fir_l_row(c)[..taps]),
-                    dot_product(&self.hist_row(c)[..taps], &self.fir_r_row(c)[..taps]),
+                dot_product_stereo(
+                    &self.hist_row(c)[..taps],
+                    &self.fir_l_row(c)[..taps],
+                    &self.fir_r_row(c)[..taps],
                 )
             } else {
-                let oldest = &self.hist_row(c)[cur + 1..taps];
-                let newest = &self.hist_row(c)[..cur + 1];
-                let fl_old = &self.fir_l_row(c)[..tail_len];
-                let fl_new = &self.fir_l_row(c)[tail_len..taps];
-                let fr_old = &self.fir_r_row(c)[..tail_len];
-                let fr_new = &self.fir_r_row(c)[tail_len..taps];
-                (
-                    dot_product(oldest, fl_old) + dot_product(newest, fl_new),
-                    dot_product(oldest, fr_old) + dot_product(newest, fr_new),
-                )
+                let (l0, r0) = dot_product_stereo(
+                    &self.hist_row(c)[cur + 1..taps],
+                    &self.fir_l_row(c)[..tail_len],
+                    &self.fir_r_row(c)[..tail_len],
+                );
+                let (l1, r1) = dot_product_stereo(
+                    &self.hist_row(c)[..cur + 1],
+                    &self.fir_l_row(c)[tail_len..taps],
+                    &self.fir_r_row(c)[tail_len..taps],
+                );
+                (l0 + l1, r0 + r1)
             };
             out_l += l_part;
             out_r += r_part;

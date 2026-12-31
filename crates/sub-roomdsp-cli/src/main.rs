@@ -150,6 +150,164 @@ fn read_wav_mono_f32(path: &str) -> Result<(u32, Vec<f32>), String> {
     Ok((sr, mono))
 }
 
+fn print_bench(json: bool, metric: &str, ms_per_block: f64, rt_x: f64, sink: f32) {
+    if json {
+        println!(
+            "{{\"metric\":\"{metric}\",\"ms_per_block\":{ms_per_block:.6},\"realtime_x\":{rt_x:.3},\"sink\":{sink:.4}}}"
+        );
+    } else {
+        println!(
+            "{metric}: {ms_per_block:.4} ms/256-sample block ({rt_x:.1}x real-time, sink={sink:.4})"
+        );
+    }
+}
+
+fn bench_gfdn_decode<const N: usize, const BUF: usize, const CH: usize, const TAPS: usize>(
+    sr: f32,
+    delays: &[usize; N],
+    matrix: MatrixKind,
+    order: HoaOrder,
+    fir_taps: Option<usize>,
+    custom: bool,
+) -> (f64, f32) {
+    let blocks = 200usize;
+    let block_len = 256usize;
+    let mut gfdn = Box::new(CoupledGfdn::<N, BUF>::new());
+    gfdn.configure(sr, delays, matrix).unwrap();
+    if custom {
+        let mut mat = [[0.0f32; N]; N];
+        for (i, row) in mat.iter_mut().enumerate() {
+            row[i] = 1.0;
+        }
+        gfdn.set_custom_matrix(&mat).unwrap();
+    }
+    gfdn.set_hoa_order(order);
+    let params = ReverbSceneParams {
+        sky_openness: 0.1,
+        mfp_m: 12.0,
+        rt60_s: 1.5,
+        er_count: 6,
+        ..ReverbSceneParams::default()
+    };
+    gfdn.set_params(&params);
+    let mut dec = Box::new(HoaDecoder::<CH, TAPS>::new(order, sr).unwrap());
+    if let Some(taps) = fir_taps {
+        let ch = order.channels();
+        let mut fir = vec![0.0f32; ch * 2 * taps];
+        fir[0] = 0.7;
+        fir[taps] = 0.7;
+        dec.load_hrtf_fir(sub_roomdsp_core::HrtfMode::MaskedMagLs, taps, &fir)
+            .unwrap();
+    }
+    let mut sink = 0.0f32;
+    let t0 = Instant::now();
+    for b in 0..blocks {
+        for i in 0..block_len {
+            let mut hoa = [0.0f32; CH];
+            let x = if b == 0 && i == 0 { 1.0 } else { 0.001 };
+            gfdn.process_into_hoa(x, &mut hoa);
+            let (l, r) = dec.decode_binaural(&hoa);
+            sink += l + r;
+        }
+    }
+    let ms = t0.elapsed().as_secs_f64() * 1000.0 / (blocks as f64);
+    (ms, sink)
+}
+
+fn run_extra_benches(json: bool) {
+    let delays_16 = [
+        887, 941, 1009, 1069, 1129, 1193, 1259, 1327, 1399, 1471, 1543, 1613, 1693, 1777, 1861,
+        1949,
+    ];
+    let cases: [(&str, f64, f32); 7] = [
+        {
+            let (ms, sink) = bench_gfdn_decode::<12, 24_000, 9, 64>(
+                48_000.0,
+                &DEFAULT_DELAYS_12_48K,
+                MatrixKind::HouseholderCoupled,
+                HoaOrder::Order2,
+                Some(64),
+                false,
+            );
+            ("gfdn12+hoa2_fir64", ms, sink)
+        },
+        {
+            let (ms, sink) = bench_gfdn_decode::<12, 24_000, 9, 256>(
+                48_000.0,
+                &DEFAULT_DELAYS_12_48K,
+                MatrixKind::HouseholderCoupled,
+                HoaOrder::Order2,
+                Some(256),
+                false,
+            );
+            ("gfdn12+hoa2_fir256", ms, sink)
+        },
+        {
+            let (ms, sink) = bench_gfdn_decode::<12, 24_000, 16, 64>(
+                48_000.0,
+                &DEFAULT_DELAYS_12_48K,
+                MatrixKind::HouseholderCoupled,
+                HoaOrder::Order3,
+                None,
+                false,
+            );
+            ("gfdn12+hoa3_analytical", ms, sink)
+        },
+        {
+            let (ms, sink) = bench_gfdn_decode::<16, 30_000, 9, 64>(
+                48_000.0,
+                &delays_16,
+                MatrixKind::Hadamard,
+                HoaOrder::Order2,
+                None,
+                false,
+            );
+            ("hadamard16+hoa2_analytical", ms, sink)
+        },
+        {
+            let (ms, sink) = bench_gfdn_decode::<12, 24_000, 9, 64>(
+                48_000.0,
+                &DEFAULT_DELAYS_12_48K,
+                MatrixKind::CustomOrtho,
+                HoaOrder::Order2,
+                None,
+                true,
+            );
+            ("customortho12+hoa2_analytical", ms, sink)
+        },
+        {
+            let (ms, sink) = bench_gfdn_decode::<12, 24_000, 9, 64>(
+                48_000.0,
+                &DEFAULT_DELAYS_12_48K,
+                MatrixKind::HouseholderCoupled,
+                HoaOrder::Order2,
+                None,
+                false,
+            );
+            ("gfdn12+hoa2_analytical_48k", ms, sink)
+        },
+        {
+            let mut d96 = [0usize; 12];
+            sub_roomdsp_core::rescale_coprime_delays(&DEFAULT_DELAYS_12_48K, 96_000.0, &mut d96)
+                .unwrap();
+            let (ms, sink) = bench_gfdn_decode::<12, 48_000, 9, 64>(
+                96_000.0,
+                &d96,
+                MatrixKind::HouseholderCoupled,
+                HoaOrder::Order2,
+                None,
+                false,
+            );
+            ("gfdn12+hoa2_analytical_96k", ms, sink)
+        },
+    ];
+    for (name, ms, sink) in cases {
+        let block_ms_audio = 256.0 / 48_000.0 * 1000.0;
+        let rt = block_ms_audio / ms.max(1e-6);
+        print_bench(json, name, ms, rt, sink);
+    }
+}
+
 fn main() {
     let args: Vec<String> = env::args().collect();
     if args.len() < 2 {
@@ -414,15 +572,8 @@ fn main() {
             let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
             let ms_per_block = elapsed_ms / (blocks as f64);
             let rt_x = 5.3333 / ms_per_block.max(1e-6);
-            if json {
-                println!(
-                    "{{\"metric\":\"gfdn12+6er+hoa2_analytical\",\"ms_per_block\":{ms_per_block:.6},\"realtime_x\":{rt_x:.3},\"sink\":{sink:.4}}}"
-                );
-            } else {
-                println!(
-                    "gfdn12+6er+hoa2_analytical: {ms_per_block:.4} ms/256-sample block ({rt_x:.1}x real-time, sink={sink:.4})"
-                );
-            }
+            print_bench(json, "gfdn12+6er+hoa2_analytical", ms_per_block, rt_x, sink);
+            run_extra_benches(json);
         }
         _ => usage(),
     }

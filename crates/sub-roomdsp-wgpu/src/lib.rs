@@ -251,6 +251,41 @@ pub fn bake_arir_gpu(
             contents: bytemuck::cast_slice(&gpu_sources),
             usage: wgpu::BufferUsages::STORAGE,
         });
+    let mut buckets: Vec<Vec<u32>> = vec![Vec::new(); frame_count];
+    for (si, tap) in sources.iter().enumerate() {
+        let delay_f = (tap.dist_m / c_mps) * sample_rate_hz;
+        let idx = delay_f.max(0.0).floor() as usize;
+        if idx < frame_count {
+            buckets[idx].push(si as u32);
+        }
+        if idx + 1 < frame_count {
+            buckets[idx + 1].push(si as u32);
+        }
+    }
+    let mut bucket_off = Vec::with_capacity(frame_count + 1);
+    let mut bucket_src = Vec::new();
+    bucket_off.push(0u32);
+    for bucket in &buckets {
+        bucket_src.extend_from_slice(bucket);
+        bucket_off.push(bucket_src.len() as u32);
+    }
+    if bucket_src.is_empty() {
+        bucket_src.push(0);
+    }
+    let off_buf = ctx
+        .device
+        .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("arir_bucket_off"),
+            contents: bytemuck::cast_slice(&bucket_off),
+            usage: wgpu::BufferUsages::STORAGE,
+        });
+    let buck_buf = ctx
+        .device
+        .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("arir_bucket_src"),
+            contents: bytemuck::cast_slice(&bucket_src),
+            usage: wgpu::BufferUsages::STORAGE,
+        });
     let out_buf = ws.out_buf.as_ref().ok_or(WgpuError::InvalidInput)?;
     let read_buf = ws.read_buf.as_ref().ok_or(WgpuError::InvalidInput)?;
 
@@ -270,6 +305,14 @@ pub fn bake_arir_gpu(
             wgpu::BindGroupEntry {
                 binding: 2,
                 resource: out_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: off_buf.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 4,
+                resource: buck_buf.as_entire_binding(),
             },
         ],
     });

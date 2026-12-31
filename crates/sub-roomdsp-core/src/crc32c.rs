@@ -31,10 +31,5 @@ pub fn crc32c(data: &[u8]) -> u32 {
 
 /// Update an existing CRC-32C checksum with `data`.
 pub fn crc32c_update(initial: u32, data: &[u8]) -> u32 {
-    let mut crc = !initial;
-    for &b in data {
-        let idx = ((crc ^ (b as u32)) & 0xFF) as usize;
-        crc = TABLE[idx] ^ (crc >> 8);
-    }
-    !crc
+    crate::simd::crc32c_update(initial, data, &TABLE)
 }
