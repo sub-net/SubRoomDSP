@@ -238,3 +238,35 @@ fn dense_stereo_fir_matches_channel_major_split_reduction() {
         }
     }
 }
+
+#[test]
+fn slewing_decay_and_routing_keep_block_parity() {
+    use sub_roomdsp_core::{CoupledGfdn, MatrixKind, ReverbSceneParams};
+    let delays = [101, 103, 107, 109, 113, 127, 131, 137];
+    let mut sample = CoupledGfdn::<8, 2_048>::new();
+    let mut block = CoupledGfdn::<8, 2_048>::new();
+    let mut params = ReverbSceneParams {
+        use_group_rt60: true,
+        group_rt60_s: [0.4, 1.6, 1.0, 1.0],
+        ..Default::default()
+    };
+    for g in [&mut sample, &mut block] {
+        g.configure(48_000.0, &delays, MatrixKind::HouseholderCoupled)
+            .unwrap();
+        g.set_params(&params);
+    }
+    let input: Vec<f32> = (0..1_003).map(|i| (i as f32 * 0.37).sin()).collect();
+    for pass in 0..3 {
+        params.group_rt60_s[1] = [1.6, 0.5, 2.0][pass];
+        params.abs_high = 0.3 * pass as f32;
+        sample.set_params(&params);
+        block.set_params(&params);
+        let mut actual = vec![[0.0; 4]; input.len()];
+        block.process_block(&input, &mut actual);
+        for (i, &x) in input.iter().enumerate() {
+            let mut expected = [0.0; 4];
+            sample.process_into_hoa(x, &mut expected);
+            assert_eq!(actual[i].map(f32::to_bits), expected.map(f32::to_bits));
+        }
+    }
+}

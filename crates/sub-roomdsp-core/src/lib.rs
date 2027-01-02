@@ -10,6 +10,7 @@ extern crate std;
 
 pub mod analysis;
 pub mod crc32c;
+pub mod decay;
 pub mod decoder;
 pub mod gfdn;
 pub mod hoa;

@@ -4,8 +4,9 @@
 #[cfg(feature = "alloc")]
 use alloc::vec::Vec;
 
+use crate::decay::{decay_band_ratios, shelf_lines, ShelfDesign, MAX_LOOP_GAIN};
 use crate::hoa::{hoa_weights, HoaOrder};
-use crate::simd::{axpy_in_place_scalar, fwht_in_place, shape_delay_lines_scalar};
+use crate::simd::{axpy_in_place_scalar, fwht_in_place};
 use crate::{
     finite, gfdn_delay_storage_samples, gfdn_line_is_modulated, gfdn_mod_pad_samples,
     min_gfdn_delay_samples, rescale_alpha, RoomError, DEFAULT_SPEED_OF_SOUND_MPS, LFO_MODULATION_S,
@@ -59,9 +60,36 @@ impl MatrixKind {
 /// Fractional delay interpolation mode for LFO-modulated lines.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InterpMode {
+    /// Cheaper, but its in-loop low-pass shortens the high-frequency decay.
     Linear,
+    /// Lossless first-order all-pass (default).
     ThiranAllPass,
 }
+
+/// Explicit per-group routing that replaces the automatic two-slope routing.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GroupRouting {
+    /// Relative input amplitude per group (`0..=4`). The total input energy
+    /// is normalized, so only the proportions matter.
+    pub input: [f32; MAX_GROUPS],
+    /// Output amplitude per group (`0..=4`).
+    pub output: [f32; MAX_GROUPS],
+    /// Givens coupling angle in radians (`0..=pi/4`).
+    pub angle_rad: f32,
+}
+
+/// Default tail width: lateral (Y) RMS relative to W for the diffuse tail.
+pub const DEFAULT_TAIL_WIDTH: f32 = 1.6;
+
+/// Input diffuser stage lengths at `48 kHz` (18.9 ms in total).
+const DIFFUSER_48K: [usize; 4] = [142, 107, 379, 277];
+const DIFFUSER_TOTAL_48K: usize = 905;
+const DIFFUSER_GAIN: f32 = 0.6;
+/// Inline diffuser storage without `alloc`; covers the full length up to 96 kHz.
+#[cfg(not(feature = "alloc"))]
+const DIFFUSER_CAP: usize = 2_048;
+/// Frames between updates of the slewed decay and routing coefficients.
+const CONTROL_PERIOD: u32 = 16;
 
 /// One 1st-order directional early-reflection tap projected onto the HOA bus.
 #[derive(Clone, Copy, Debug)]
@@ -114,11 +142,18 @@ impl EarlyReflectionTap {
 pub struct ReverbSceneParams {
     pub sky_openness: f32,
     pub mfp_m: f32,
+    /// Band absorption (`0..=1`). Only the ratios between bands matter; see
+    /// [`crate::decay::decay_band_ratios`].
     pub abs_low: f32,
     pub abs_mid: f32,
     pub abs_high: f32,
+    /// Energy exchange between coupled groups (`0..=1`).
     pub coupling: f32,
+    /// Mid-band (1 kHz) decay time in seconds (`0.1..=10`).
     pub rt60_s: f32,
+    /// Per-group mid-band decay times. When the two groups of a coupled pair
+    /// differ by more than about 1.8x, input goes mainly to the shorter group
+    /// and the tail decays with two slopes.
     pub group_rt60_s: [f32; MAX_GROUPS],
     pub use_group_rt60: bool,
     pub intensity: f32,
@@ -148,25 +183,50 @@ impl Default for ReverbSceneParams {
 #[derive(Clone, Copy, Debug)]
 struct ReverbGains {
     wet: f32,
-    fb: [f32; MAX_GROUPS],
-    lf: f32,
-    mf: f32,
-    hf: f32,
-    coupling: f32,
+    /// Sine and cosine of the coupling angle.
+    cross: f32,
+    keep: f32,
     slap_boost: f32,
+    input: [f32; MAX_GROUPS],
+    output: [f32; MAX_GROUPS],
 }
 
 impl Default for ReverbGains {
     fn default() -> Self {
+        let (cross, keep) = libm::sincosf(0.13);
         Self {
             wet: 0.25,
-            fb: [0.5; MAX_GROUPS],
-            lf: 0.25,
-            mf: 0.35,
-            hf: 0.50,
-            coupling: 0.20,
+            cross,
+            keep,
             slap_boost: 1.0,
+            input: [0.0; MAX_GROUPS],
+            output: [1.0; MAX_GROUPS],
         }
+    }
+}
+
+/// Fixed, balanced sign patterns for line inputs and outputs.
+const fn line_sign(pattern: u64, i: usize) -> f32 {
+    if (pattern >> (i & 63)) & 1 == 0 {
+        1.0
+    } else {
+        -1.0
+    }
+}
+const INPUT_SIGNS: u64 = 0xC6A3_596A_5639_3C69;
+const OUTPUT_SIGNS: u64 = 0x5365_93C3_3C9A_66AA;
+
+#[inline]
+fn slew_to(cur: &mut f32, target: f32, k: f32) -> bool {
+    let d = target - *cur;
+    let next = *cur + d * k;
+    // Snap once close, or when f32 rounding would stall the approach.
+    if d.abs() <= 2e-5 || next == *cur {
+        *cur = target;
+        false
+    } else {
+        *cur = next;
+        true
     }
 }
 
@@ -250,13 +310,30 @@ pub struct CoupledGfdn<const N: usize, const MAX_BUF: usize> {
     cursors: [usize; N],
     custom_matrix_active: bool,
     custom_full: [[f32; N]; N],
-    low_alpha: f32,
-    high_alpha: f32,
+    max_loop_gain: f64,
+    design: ShelfDesign,
+    shelf_target: [[f32; N]; 4],
+    shelf: [[f32; N]; 4],
+    /// Inputs of the last fit, so unchanged parameters skip the solve.
+    fit_key: Option<([f32; 3], [f32; MAX_GROUPS])>,
     dc_alpha: f32,
+    dc_state: f32,
     slew: f32,
+    control_slew: f32,
+    control_tick: u32,
+    slewing: bool,
     lp_state: [f32; N],
     low_state: [f32; N],
-    hp_state: [f32; N],
+    #[cfg(not(feature = "alloc"))]
+    diff_mem: [f32; DIFFUSER_CAP],
+    diff_base: [usize; 4],
+    diff_len: [usize; 4],
+    diff_cur: [usize; 4],
+    routing: Option<GroupRouting>,
+    /// Per-line signed input gain and output gain derived from `cur`.
+    line_in: [f32; N],
+    line_out: [f32; N],
+    tail_width: f32,
     thiran_state: [f32; 4],
     lfo_phase: [f32; 4],
     lfo_inc: [f32; 4],
@@ -271,13 +348,7 @@ pub struct CoupledGfdn<const N: usize, const MAX_BUF: usize> {
     er_lp: [f32; MAX_ER_TAPS],
     target: ReverbSceneParams,
     gains: ReverbGains,
-    cur_wet: f32,
-    cur_fb: [f32; MAX_GROUPS],
-    cur_lf_damp: f32,
-    cur_mf_damp: f32,
-    cur_hf_damp: f32,
-    cur_coupling: f32,
-    cur_slap_boost: f32,
+    cur: ReverbGains,
     speed_of_sound_mps: f32,
     configured: bool,
 }
@@ -304,7 +375,7 @@ impl<const N: usize, const MAX_BUF: usize> CoupledGfdn<N, MAX_BUF> {
             sample_rate: REF_SAMPLE_RATE_HZ,
             hoa_order: HoaOrder::Order2,
             matrix_kind: MatrixKind::HouseholderCoupled,
-            interp_mode: InterpMode::Linear,
+            interp_mode: InterpMode::ThiranAllPass,
             group_count: if N >= 8 { 2 } else { 1 },
             group_ids,
             group_counts: [0; MAX_GROUPS],
@@ -319,13 +390,28 @@ impl<const N: usize, const MAX_BUF: usize> CoupledGfdn<N, MAX_BUF> {
             cursors: [0; N],
             custom_matrix_active: false,
             custom_full,
-            low_alpha: 0.0448,
-            high_alpha: 0.308,
+            max_loop_gain: MAX_LOOP_GAIN,
+            design: ShelfDesign::new(REF_SAMPLE_RATE_HZ),
+            shelf_target: [[1.0; N], [0.0; N], [0.5; N], [0.0; N]],
+            shelf: [[1.0; N], [0.0; N], [0.5; N], [0.0; N]],
+            fit_key: None,
             dc_alpha: 0.0045,
+            dc_state: 0.0,
             slew: 0.000_25,
+            control_slew: 0.004,
+            control_tick: 0,
+            slewing: false,
             lp_state: [0.0; N],
             low_state: [0.0; N],
-            hp_state: [0.0; N],
+            #[cfg(not(feature = "alloc"))]
+            diff_mem: [0.0; DIFFUSER_CAP],
+            diff_base: [0; 4],
+            diff_len: [1; 4],
+            diff_cur: [0; 4],
+            routing: None,
+            line_in: [0.0; N],
+            line_out: [1.0; N],
+            tail_width: DEFAULT_TAIL_WIDTH,
             thiran_state: [0.0; 4],
             lfo_phase: [
                 0.0,
@@ -345,13 +431,7 @@ impl<const N: usize, const MAX_BUF: usize> CoupledGfdn<N, MAX_BUF> {
             er_lp: [0.0; MAX_ER_TAPS],
             target: ReverbSceneParams::default(),
             gains: ReverbGains::default(),
-            cur_wet: 0.25,
-            cur_fb: [0.5; MAX_GROUPS],
-            cur_lf_damp: 0.25,
-            cur_mf_damp: 0.35,
-            cur_hf_damp: 0.50,
-            cur_coupling: 0.20,
-            cur_slap_boost: 1.0,
+            cur: ReverbGains::default(),
             speed_of_sound_mps: DEFAULT_SPEED_OF_SOUND_MPS,
             configured: false,
         }
@@ -365,6 +445,26 @@ impl<const N: usize, const MAX_BUF: usize> CoupledGfdn<N, MAX_BUF> {
     /// Select linear or 1st-order Thiran all-pass fractional delay interpolation.
     pub fn set_interp_mode(&mut self, mode: InterpMode) {
         self.interp_mode = mode;
+    }
+
+    /// Set the lateral (Y) RMS of the diffuse tail relative to W (`0..=2`).
+    /// About 0.58 matches a natural diffuse field; higher values decorrelate
+    /// the left and right outputs of mid/side style decoders.
+    pub fn set_tail_width(&mut self, width: f32) {
+        self.tail_width = finite(width).clamp(0.0, 2.0);
+        self.rebuild_line_hoa();
+    }
+
+    /// Override the automatic per-group routing, or pass `None` to restore it.
+    /// Changes slew like other parameters and never allocate.
+    pub fn set_group_routing(&mut self, routing: Option<GroupRouting>) {
+        self.routing = routing.map(|r| GroupRouting {
+            input: r.input.map(|v| finite(v).clamp(0.0, 4.0)),
+            output: r.output.map(|v| finite(v).clamp(0.0, 4.0)),
+            angle_rad: finite(r.angle_rad).clamp(0.0, core::f32::consts::FRAC_PI_4),
+        });
+        let params = self.target;
+        self.update_gains(&params);
     }
 
     /// Set the Ambisonics output order used when projecting diffuse lines into HOA.
@@ -453,20 +553,37 @@ impl<const N: usize, const MAX_BUF: usize> CoupledGfdn<N, MAX_BUF> {
             next_lengths[i] = line_len;
             cursor = next;
         }
+        // Keep the diffuser short compared with unusually short networks.
+        let mean_delay = delays.iter().sum::<usize>() as f32 / N as f32;
+        let diff_scale =
+            (sample_rate_hz / REF_SAMPLE_RATE_HZ).min(0.6 * mean_delay / DIFFUSER_TOTAL_48K as f32);
+        #[cfg(not(feature = "alloc"))]
+        let diff_scale = diff_scale.min((DIFFUSER_CAP - 4) as f32 / DIFFUSER_TOTAL_48K as f32);
+        let diff_len = DIFFUSER_48K.map(|d| ((d as f32 * diff_scale) as usize).max(1));
+        #[cfg(feature = "alloc")]
+        let diff_total: usize = diff_len.iter().sum();
         // Allocate the replacement buffer first. A failed reserve must leave
         // the previously configured engine able to process audio.
         #[cfg(feature = "alloc")]
         let next_mem = {
             let mut mem = Vec::new();
-            mem.try_reserve_exact(needed)
+            mem.try_reserve_exact(needed + diff_total)
                 .map_err(|_| RoomError::BufferTooSmall)?;
-            mem.resize(needed, 0.0);
+            mem.resize(needed + diff_total, 0.0);
             mem
         };
         #[cfg(feature = "alloc")]
         {
             self.delay_mem = next_mem;
         }
+        // With `alloc` the diffuser shares the delay allocation.
+        let mut base = if cfg!(feature = "alloc") { needed } else { 0 };
+        for (slot, &len) in self.diff_base.iter_mut().zip(&diff_len) {
+            *slot = base;
+            base += len;
+        }
+        self.diff_len = diff_len;
+        self.max_loop_gain = MAX_LOOP_GAIN;
         self.offsets = next_offsets;
         self.lengths = next_lengths;
         self.delays = *delays;
@@ -478,10 +595,12 @@ impl<const N: usize, const MAX_BUF: usize> CoupledGfdn<N, MAX_BUF> {
         self.modulation_samples = mod_samples;
         self.lfo_inc =
             [0.23, 0.31, 0.41, 0.53].map(|hz| core::f32::consts::TAU * hz / sample_rate_hz);
-        self.low_alpha = rescale_alpha(0.0448, sample_rate_hz);
-        self.high_alpha = rescale_alpha(0.308, sample_rate_hz);
+        self.design = ShelfDesign::new(sample_rate_hz);
+        self.fit_key = None;
         self.dc_alpha = rescale_alpha(0.0045, sample_rate_hz);
         self.slew = rescale_alpha(0.000_25, sample_rate_hz);
+        self.control_slew =
+            -libm::expm1(libm::log1p(-(self.slew as f64)) * CONTROL_PERIOD as f64) as f32;
         self.er_len = DEFAULT_ER_BUF_LEN.min(
             (libm::roundf((DEFAULT_ER_BUF_LEN as f32) * (sample_rate_hz / REF_SAMPLE_RATE_HZ))
                 as usize)
@@ -492,12 +611,21 @@ impl<const N: usize, const MAX_BUF: usize> CoupledGfdn<N, MAX_BUF> {
         self.configured = true;
         let params = self.target;
         self.set_params(&params);
+        // The delay memory is empty, so start from the calibrated decay.
+        let wet = self.cur.wet;
+        let slap = self.cur.slap_boost;
+        self.snap_gains();
+        self.cur.wet = wet;
+        self.cur.slap_boost = slap;
+        self.slewing = true;
         Ok(())
     }
 
     /// Install a validated orthogonal feedback matrix (`||U^T U - I||_inf < 1e-4`).
     pub fn set_custom_matrix(&mut self, mat: &[[f32; N]; N]) -> Result<(), RoomError> {
+        let mut residual = 0.0f32;
         for i in 0..N {
+            let mut row_err = 0.0f32;
             for j in 0..N {
                 if !mat[i][j].is_finite() {
                     return Err(RoomError::NonFiniteValue);
@@ -507,14 +635,23 @@ impl<const N: usize, const MAX_BUF: usize> CoupledGfdn<N, MAX_BUF> {
                     dot += row[i] * row[j];
                 }
                 let expected = if i == j { 1.0 } else { 0.0 };
-                if (dot - expected).abs() > 1e-4 {
+                let err = (dot - expected).abs();
+                if err > 1e-4 {
                     return Err(RoomError::NonOrthogonalMatrix);
                 }
+                row_err += err;
             }
+            residual = residual.max(row_err);
         }
         self.custom_full = *mat;
         self.custom_matrix_active = true;
         self.matrix_kind = MatrixKind::CustomOrtho;
+        // Gershgorin bound on ||U||_2 keeps a slightly inexact matrix stable.
+        self.max_loop_gain = MAX_LOOP_GAIN / libm::sqrt(1.0 + residual as f64);
+        self.fit_key = None;
+        let params = self.target;
+        self.update_gains(&params);
+        self.shelf = self.shelf_target;
         Ok(())
     }
 
@@ -524,23 +661,77 @@ impl<const N: usize, const MAX_BUF: usize> CoupledGfdn<N, MAX_BUF> {
         self.cursors.fill(0);
         self.lp_state.fill(0.0);
         self.low_state.fill(0.0);
-        self.hp_state.fill(0.0);
+        self.dc_state = 0.0;
+        self.diff_cur.fill(0);
+        #[cfg(not(feature = "alloc"))]
+        self.diff_mem.fill(0.0);
+        self.control_tick = 0;
         self.thiran_state.fill(0.0);
         self.er_buf.fill(0.0);
         self.er_cursor = 0;
         self.er_lp.fill(0.0);
     }
 
-    /// Distribute diffuse delay-line outputs uniformly over the sphere using a Fibonacci spiral.
+    /// Spread each group's lines over the whole sphere on a Fibonacci spiral,
+    /// then balance the first-order weights so the tail has no net direction.
     fn rebuild_line_hoa(&mut self) {
         let golden = core::f32::consts::PI * (3.0 - libm::sqrtf(5.0));
         let denom = ((N.max(2) - 1) as f32).max(1.0);
+        let mut slot_of = [0usize; N];
+        let mut next = 0usize;
+        for k in 0..N {
+            for g in 0..self.group_count {
+                if k < self.group_counts[g] {
+                    slot_of[self.group_members[g][k] as usize] = next;
+                    next += 1;
+                }
+            }
+        }
+        // Compensate the extra side energy of a mid/side decode with side/mid = 0.5.
+        let comp = libm::sqrtf(1.08 / (1.0 + 0.25 * self.tail_width * self.tail_width));
         for (i, slot) in self.line_hoa.iter_mut().enumerate() {
-            let z = (1.0 - (i as f32 / denom) * 1.4).clamp(-0.6, 0.8);
+            let k = slot_of[i] as f32;
+            let z = (1.0 - (k / denom) * 1.4).clamp(-0.6, 0.8);
             let r = libm::sqrtf((1.0 - z * z).max(0.0));
-            let theta = golden * (i as f32);
+            let theta = golden * k;
             let dir = [libm::cosf(theta) * r, libm::sinf(theta) * r, z];
-            *slot = hoa_weights::<16>(self.hoa_order, dir);
+            let sign = line_sign(OUTPUT_SIGNS, i) * comp;
+            *slot = hoa_weights::<16>(self.hoa_order, dir).map(|w| w * sign);
+        }
+        for g in 0..self.group_count {
+            let members = &self.group_members[g][..self.group_counts[g]];
+            let count = members.len() as f32;
+            if members.len() < 3 {
+                for &m in members {
+                    self.line_hoa[m as usize][1] *= self.tail_width / 0.577;
+                }
+                continue;
+            }
+            for ch in 1..4 {
+                // Remove the component aligned with W.
+                let mut dot = 0.0f32;
+                for &m in members {
+                    let w = &self.line_hoa[m as usize];
+                    dot += w[0] * w[ch];
+                }
+                let mut energy = 0.0f32;
+                for &m in members {
+                    let w = &mut self.line_hoa[m as usize];
+                    w[ch] -= dot / (count * comp * comp) * w[0];
+                    energy += w[ch] * w[ch];
+                }
+                let rms = libm::sqrtf(energy / count) / comp;
+                let want = if ch == 1 {
+                    self.tail_width
+                } else {
+                    rms.min(0.577)
+                };
+                if rms > 1e-3 {
+                    for &m in members {
+                        self.line_hoa[m as usize][ch] *= want / rms;
+                    }
+                }
+            }
         }
     }
 
@@ -574,13 +765,18 @@ impl<const N: usize, const MAX_BUF: usize> CoupledGfdn<N, MAX_BUF> {
 
     /// Snap smoothed gains immediately to the current targets (useful in offline IR bakes).
     pub fn snap_gains(&mut self) {
-        self.cur_wet = self.gains.wet;
-        self.cur_fb = self.gains.fb;
-        self.cur_lf_damp = self.gains.lf;
-        self.cur_mf_damp = self.gains.mf;
-        self.cur_hf_damp = self.gains.hf;
-        self.cur_coupling = self.gains.coupling;
-        self.cur_slap_boost = self.gains.slap_boost;
+        self.cur = self.gains;
+        self.shelf = self.shelf_target;
+        self.slewing = false;
+        self.spread_routing();
+    }
+
+    fn spread_routing(&mut self) {
+        for i in 0..N {
+            let g = self.group_ids[i] as usize;
+            self.line_in[i] = self.cur.input[g] * line_sign(INPUT_SIGNS, i);
+            self.line_out[i] = self.cur.output[g];
+        }
     }
 
     /// Update live acoustic scene targets (zero heap allocations, smooth slewing).
@@ -614,6 +810,13 @@ impl<const N: usize, const MAX_BUF: usize> CoupledGfdn<N, MAX_BUF> {
         }
         self.target = p;
 
+        self.update_gains(&p);
+    }
+
+    fn update_gains(&mut self, p: &ReverbSceneParams) {
+        if !self.configured {
+            return;
+        }
         let enclosed = (1.0 - p.sky_openness).clamp(0.0, 1.0);
         let hall_factor = ((p.mfp_m - 5.0) / 14.0).clamp(0.0, 1.0)
             * ((0.35 - p.sky_openness) / 0.35).clamp(0.0, 1.0);
@@ -621,48 +824,134 @@ impl<const N: usize, const MAX_BUF: usize> CoupledGfdn<N, MAX_BUF> {
         self.gains.slap_boost = 1.0 + hall_factor * (0.45 + 0.55 * stone_bright);
         self.gains.wet =
             ((0.06 + enclosed * 0.24 + hall_factor * 0.22) * p.intensity).clamp(0.0, 0.72);
-        self.gains.lf = (p.abs_low * (1.0 - 0.18 * hall_factor)).clamp(0.0, 0.95);
-        self.gains.mf = (p.abs_mid * (1.0 - 0.20 * hall_factor)).clamp(0.0, 0.95);
-        self.gains.hf = (p.abs_high * (1.0 - 0.22 * hall_factor)).clamp(0.0, 0.95);
-        self.gains.coupling = p.coupling.clamp(0.0, 0.65);
 
-        let mut g_sum = [0.0f32; MAX_GROUPS];
-        let mut g_cnt = [0u32; MAX_GROUPS];
-        for i in 0..N {
-            let gid = (self.group_ids[i] as usize).min(MAX_GROUPS - 1);
-            g_sum[gid] += self.delays[i] as f32;
-            g_cnt[gid] += 1;
-        }
-        for gid in 0..MAX_GROUPS {
-            let rt60 = if p.use_group_rt60 {
-                finite(p.group_rt60_s[gid]).clamp(0.10, 10.0)
+        let rt60: [f32; MAX_GROUPS] = core::array::from_fn(|g| {
+            if p.use_group_rt60 {
+                finite(p.group_rt60_s[g]).clamp(0.10, 10.0)
             } else {
                 p.rt60_s
-            };
-            let mean_tau = if g_cnt[gid] > 0 {
-                (g_sum[gid] / (g_cnt[gid] as f32)) / self.sample_rate
-            } else {
-                0.03
-            };
-            let fb = libm::powf(10.0, -3.0 * mean_tau / rt60);
-            self.gains.fb[gid] = fb.clamp(0.05, 0.995);
+            }
+        });
+        let ratios = decay_band_ratios(p.abs_low, p.abs_mid, p.abs_high);
+        if self.fit_key != Some((ratios, rt60)) {
+            self.fit_key = Some((ratios, rt60));
+            for i in 0..N {
+                let tau = self.delays[i] as f64 / self.sample_rate as f64;
+                let target = rt60[self.group_ids[i] as usize] as f64;
+                let c = self.design.fit(tau, target, ratios, self.max_loop_gain);
+                for (row, v) in self.shelf_target.iter_mut().zip(c) {
+                    row[i] = v;
+                }
+            }
         }
+
+        let routing = self
+            .routing
+            .unwrap_or_else(|| self.auto_routing(&rt60, p.coupling));
+        (self.gains.cross, self.gains.keep) = libm::sincosf(routing.angle_rad);
+        let mut energy = 0.0f32;
+        for g in 0..self.group_count {
+            energy += self.group_counts[g] as f32 * routing.input[g] * routing.input[g];
+        }
+        let norm = if energy > 1e-12 {
+            1.0 / libm::sqrtf(energy)
+        } else {
+            0.0
+        };
+        self.gains.input = routing.input.map(|v| v * norm);
+        self.gains.output = routing.output;
+        self.slewing = true;
+    }
+
+    /// Similar groups share the input equally. For strongly different groups
+    /// the shorter one takes most of the input and the exchange is limited,
+    /// which yields a fast early slope followed by a slow late slope.
+    fn auto_routing(&self, rt60: &[f32; MAX_GROUPS], coupling: f32) -> GroupRouting {
+        let mut input = [1.0f32; MAX_GROUPS];
+        let mut blend = 0.0f32;
+        if self.matrix_kind == MatrixKind::HouseholderCoupled {
+            let mut a = 0;
+            while a + 1 < self.group_count {
+                let b = a + 1;
+                if self.group_counts[a] > 0 && self.group_counts[b] > 0 {
+                    let (short, long) = if rt60[a] <= rt60[b] { (a, b) } else { (b, a) };
+                    let t = ((rt60[long] / rt60[short] - 1.8) / 0.8).clamp(0.0, 1.0);
+                    let t = t * t * (3.0 - 2.0 * t);
+                    // Interpolate geometrically so the share moves evenly in dB.
+                    input[long] = libm::powf(0.15 + 0.15 * coupling, t);
+                    blend = blend.max(t);
+                }
+                a += 2;
+            }
+        }
+        let wide = coupling.min(0.65) * 0.65;
+        let narrow = 0.1 * coupling;
+        GroupRouting {
+            input,
+            output: [1.0; MAX_GROUPS],
+            angle_rad: wide + (narrow - wide) * blend,
+        }
+    }
+
+    fn control_step(&mut self) {
+        let k = self.control_slew;
+        let (c, t) = (&mut self.cur, &self.gains);
+        let mut moving = slew_to(&mut c.slap_boost, t.slap_boost, k);
+        moving |= slew_to(&mut c.cross, t.cross, k);
+        moving |= slew_to(&mut c.keep, t.keep, k);
+        for g in 0..self.group_count {
+            moving |= slew_to(&mut c.input[g], t.input[g], k);
+            moving |= slew_to(&mut c.output[g], t.output[g], k);
+        }
+        for (cur, target) in self
+            .shelf
+            .as_flattened_mut()
+            .iter_mut()
+            .zip(self.shelf_target.as_flattened())
+        {
+            moving |= slew_to(cur, *target, k);
+        }
+        self.slewing = moving;
+        self.spread_routing();
+    }
+
+    /// DC-block and diffuse the mono send before it enters the delay lines.
+    #[inline]
+    fn excite(&mut self, send: f32) -> f32 {
+        let x = send.clamp(-64.0, 64.0);
+        self.dc_state += (x - self.dc_state) * self.dc_alpha;
+        let mut y = x - self.dc_state;
+        #[cfg(feature = "alloc")]
+        let mem = &mut self.delay_mem[..];
+        #[cfg(not(feature = "alloc"))]
+        let mem = &mut self.diff_mem[..];
+        for k in 0..4 {
+            let slot = &mut mem[self.diff_base[k] + self.diff_cur[k]];
+            let delayed = *slot;
+            let v = y + DIFFUSER_GAIN * delayed;
+            *slot = v;
+            y = delayed - DIFFUSER_GAIN * v;
+            self.diff_cur[k] += 1;
+            if self.diff_cur[k] == self.diff_len[k] {
+                self.diff_cur[k] = 0;
+            }
+        }
+        y
     }
 
     #[inline]
     fn prepare_frame<const CH: usize>(&mut self, send: f32, hoa: &mut [f32; CH]) -> bool {
-        self.cur_wet += (self.gains.wet - self.cur_wet) * self.slew;
-        for g in 0..self.group_count {
-            self.cur_fb[g] += (self.gains.fb[g] - self.cur_fb[g]) * self.slew;
+        self.cur.wet += (self.gains.wet - self.cur.wet) * self.slew;
+        if self.slewing {
+            if self.control_tick == 0 {
+                self.control_step();
+                self.control_tick = CONTROL_PERIOD;
+            }
+            self.control_tick -= 1;
         }
-        self.cur_lf_damp += (self.gains.lf - self.cur_lf_damp) * self.slew;
-        self.cur_mf_damp += (self.gains.mf - self.cur_mf_damp) * self.slew;
-        self.cur_hf_damp += (self.gains.hf - self.cur_hf_damp) * self.slew;
-        self.cur_coupling += (self.gains.coupling - self.cur_coupling) * self.slew;
-        self.cur_slap_boost += (self.gains.slap_boost - self.cur_slap_boost) * self.slew;
 
         let intensity = self.target.intensity;
-        let muted = intensity <= 0.000_1 && self.cur_wet < 1e-4;
+        let muted = intensity <= 0.000_1 && self.cur.wet < 1e-4;
 
         // 1. Directional 1st-order early reflections into the HOA bus.
         let ec = self.er_cursor;
@@ -683,7 +972,7 @@ impl<const N: usize, const MAX_BUF: usize> CoupledGfdn<N, MAX_BUF> {
             let raw = self.er_buf[ridx];
             self.er_lp[t] += (raw - self.er_lp[t]) * self.er_alpha[t];
             if !muted {
-                let refl = self.er_lp[t] * tap.gain * self.cur_slap_boost * intensity.min(1.3);
+                let refl = self.er_lp[t] * tap.gain * self.cur.slap_boost * intensity.min(1.3);
                 axpy_in_place_scalar(hoa, &tap.hoa_weights[..CH.min(16)], refl);
             }
         }
@@ -708,8 +997,13 @@ impl<const N: usize, const MAX_BUF: usize> CoupledGfdn<N, MAX_BUF> {
         let len = self.lengths[i];
         // Configured delay >= ceil(depth) + 4 and length includes
         // ceil(depth) + 2 extra samples. Both neighbours fit in one wrap.
-        let integer = delay as i32;
-        let frac = (delay - integer as f32).min(0.999);
+        // The all-pass keeps its fraction in 0.5..1.5, away from the pole at -1.
+        let offset = match self.interp_mode {
+            InterpMode::Linear => 0.0,
+            InterpMode::ThiranAllPass => 0.5,
+        };
+        let integer = (delay - offset) as i32;
+        let frac = delay - integer as f32;
         let d0 = integer as usize;
         let p0 = if idx < d0 { idx + len - d0 } else { idx - d0 };
         let p1 = if p0 == 0 { len - 1 } else { p0 - 1 };
@@ -717,7 +1011,7 @@ impl<const N: usize, const MAX_BUF: usize> CoupledGfdn<N, MAX_BUF> {
         let a = self.delay_mem[base + p0];
         let b = self.delay_mem[base + p1];
         match self.interp_mode {
-            InterpMode::Linear => a + (b - a) * frac,
+            InterpMode::Linear => a + (b - a) * frac.min(0.999),
             InterpMode::ThiranAllPass => {
                 let coeff = (1.0 - frac) / (1.0 + frac);
                 let out = coeff * (a - self.thiran_state[slot]) + b;
@@ -729,25 +1023,15 @@ impl<const N: usize, const MAX_BUF: usize> CoupledGfdn<N, MAX_BUF> {
 
     #[inline]
     fn shape(&mut self, taps: &[f32; N]) -> [f32; N] {
-        let g_low = (1.0 - self.cur_lf_damp * 0.42).clamp(0.55, 1.0);
-        let g_mid = (1.0 - self.cur_mf_damp * 0.34).clamp(0.62, 1.0);
-        let g_high = (1.0 - self.cur_hf_damp * 0.62).clamp(0.28, 1.0);
-
         let mut y = [0.0f32; N];
-        shape_delay_lines_scalar(
+        shelf_lines(
             taps,
+            &self.shelf,
+            self.design.alpha,
             &mut self.low_state,
             &mut self.lp_state,
-            &mut self.hp_state,
-            self.low_alpha,
-            self.high_alpha,
-            self.dc_alpha,
-            g_low,
-            g_mid,
-            g_high,
             &mut y,
         );
-
         y
     }
 
@@ -799,8 +1083,7 @@ impl<const N: usize, const MAX_BUF: usize> CoupledGfdn<N, MAX_BUF> {
                 for i in 0..N {
                     mixed[i] = y[i] - g_sum[self.group_ids[i] as usize];
                 }
-                let theta = (self.cur_coupling * 0.65).clamp(0.0, core::f32::consts::FRAC_PI_4);
-                let (c_cross, c_keep) = libm::sincosf(theta);
+                let (c_cross, c_keep) = (self.cur.cross, self.cur.keep);
                 let mut pair = 0usize;
                 while pair + 1 < self.group_count {
                     let ga = pair;
@@ -844,16 +1127,10 @@ impl<const N: usize, const MAX_BUF: usize> CoupledGfdn<N, MAX_BUF> {
         }
 
         // 4. Write per-line feedback + input excitation and recover cleanly from non-finite values.
-        let in_scale = 1.0 / libm::sqrtf(N as f32);
+        let input = self.excite(send);
         let mut contaminated = false;
         for (i, &mi) in mixed.iter().enumerate() {
-            let gid = self.group_ids[i] as usize;
-            let boost = if gid > 0 {
-                1.0 + 0.25 * self.cur_coupling
-            } else {
-                1.0
-            };
-            let next = mi * self.cur_fb[gid] + send * in_scale * boost;
+            let next = mi + input * self.line_in[i];
             let base = self.offsets[i];
             let cur = self.cursors[i];
             if !next.is_finite() {
@@ -873,12 +1150,13 @@ impl<const N: usize, const MAX_BUF: usize> CoupledGfdn<N, MAX_BUF> {
             return;
         }
 
-        // 5. Inject diffuse coupled tail into the shared HOA bus.
+        // 5. Inject diffuse coupled tail into the shared HOA bus. Tapping before
+        // the decay filter keeps the onset level independent of line length.
         if !muted {
-            let out_scale = self.cur_wet * (0.24 / libm::sqrtf((N as f32) / 12.0));
+            let out_scale = self.cur.wet * (0.24 / libm::sqrtf((N as f32) / 12.0));
             let ch_n = CH.min(16);
-            for (&val, weights) in y.iter().zip(&self.line_hoa) {
-                axpy_in_place_scalar(hoa, &weights[..ch_n], val * out_scale);
+            for ((&val, &gain), weights) in taps.iter().zip(&self.line_out).zip(&self.line_hoa) {
+                axpy_in_place_scalar(hoa, &weights[..ch_n], val * (out_scale * gain));
             }
         }
     }
@@ -896,7 +1174,7 @@ impl<const N: usize, const MAX_BUF: usize> CoupledGfdn<N, MAX_BUF> {
             && self.delays.iter().enumerate().all(|(i, &d)| {
                 d >= TILE
                     + if self.lfo_enabled && Self::is_modulated_line(i) {
-                        depth
+                        depth + 1
                     } else {
                         0
                     }
@@ -923,7 +1201,9 @@ impl<const N: usize, const MAX_BUF: usize> CoupledGfdn<N, MAX_BUF> {
             let cur = self.cursors[i];
             if self.lfo_enabled && Self::is_modulated_line(i) {
                 let delays: Row = core::array::from_fn(|_| self.next_delay(i));
-                let d = delays[0] as i32;
+                let linear = self.interp_mode == InterpMode::Linear;
+                let offset = if linear { 0.0 } else { 0.5 };
+                let d = (delays[0] - offset) as i32;
                 let read = if cur >= d as usize {
                     cur - d as usize
                 } else {
@@ -931,19 +1211,32 @@ impl<const N: usize, const MAX_BUF: usize> CoupledGfdn<N, MAX_BUF> {
                 };
                 // Slow modulation usually leaves the integer tap fixed. In
                 // that case both neighbours are contiguous SIMD loads.
-                if self.interp_mode == InterpMode::Linear
-                    && read > 0
+                if read > 0
                     && read + TILE <= len
-                    && delays.iter().fold(true, |same, &v| {
-                        same & (v >= d as f32) & (v < (d + 1) as f32)
-                    })
+                    && delays
+                        .iter()
+                        .fold(true, |same, &v| same & ((v - offset) as i32 == d))
                 {
                     let start = self.offsets[i] + read;
                     let samples = &self.delay_mem[start - 1..start + TILE];
-                    for j in 0..TILE {
-                        let frac = (delays[j] - d as f32).min(0.999);
-                        let a = samples[j + 1];
-                        line[j] = a + (samples[j] - a) * frac;
+                    if linear {
+                        for j in 0..TILE {
+                            let frac = (delays[j] - d as f32).min(0.999);
+                            let a = samples[j + 1];
+                            line[j] = a + (samples[j] - a) * frac;
+                        }
+                    } else {
+                        let coeff: Row = core::array::from_fn(|j| {
+                            let frac = delays[j] - d as f32;
+                            (1.0 - frac) / (1.0 + frac)
+                        });
+                        let state = &mut self.thiran_state[Self::lfo_slot(i)];
+                        let mut prev = *state;
+                        for j in 0..TILE {
+                            prev = coeff[j] * (samples[j + 1] - prev) + samples[j];
+                            line[j] = prev;
+                        }
+                        *state = prev;
                     }
                 } else {
                     for (j, tap) in line.iter_mut().enumerate() {
@@ -970,19 +1263,24 @@ impl<const N: usize, const MAX_BUF: usize> CoupledGfdn<N, MAX_BUF> {
             }
         }
 
-        let mut coupling = [0.0; TILE];
-        let mut feedback = [[0.0; TILE]; MAX_GROUPS];
+        let mut cross = [0.0; TILE];
+        let mut keep = [0.0; TILE];
         let mut input = [0.0; TILE];
-        let in_scale = 1.0 / libm::sqrtf(N as f32);
+        let mut line_in = [[0.0; TILE]; N];
+        let slewing = self.slewing;
         let tail = 0.24 / libm::sqrtf(N as f32 / 12.0);
         for j in 0..TILE {
             let x = finite(send[j]);
             let muted = self.prepare_frame(x, &mut hoa[j]);
-            input[j] = x * in_scale;
-            coupling[j] = self.cur_coupling;
-            for (row, gain) in feedback.iter_mut().zip(self.cur_fb) {
-                row[j] = gain;
+            let e = self.excite(x);
+            input[j] = e;
+            if slewing {
+                for (row, &gain) in line_in.iter_mut().zip(&self.line_in) {
+                    row[j] = e * gain;
+                }
             }
+            cross[j] = self.cur.cross;
+            keep[j] = self.cur.keep;
             // The one-pole filters are recursive in time, independent across lines.
             let taps = core::array::from_fn(|i| lines[i][j]);
             let y = self.shape(&taps);
@@ -990,9 +1288,15 @@ impl<const N: usize, const MAX_BUF: usize> CoupledGfdn<N, MAX_BUF> {
                 line[j] = value;
             }
             if !muted {
-                let scale = self.cur_wet * tail;
-                for (&value, weights) in y.iter().zip(&self.line_hoa) {
-                    axpy_in_place_scalar(&mut hoa[j], &weights[..CH.min(16)], value * scale);
+                let scale = self.cur.wet * tail;
+                for ((&value, &gain), weights) in
+                    taps.iter().zip(&self.line_out).zip(&self.line_hoa)
+                {
+                    axpy_in_place_scalar(
+                        &mut hoa[j],
+                        &weights[..CH.min(16)],
+                        value * (scale * gain),
+                    );
                 }
             }
         }
@@ -1006,18 +1310,20 @@ impl<const N: usize, const MAX_BUF: usize> CoupledGfdn<N, MAX_BUF> {
             custom: self
                 .custom_matrix_active
                 .then_some(self.custom_full.as_flattened()),
-            coupling: &coupling,
+            cross: &cross,
+            keep: &keep,
         }
         .apply(&lines, &mut mixed);
 
-        let boosted: Row = core::array::from_fn(|j| input[j] * (1.0 + 0.25 * coupling[j]));
         let mut contaminated = false;
         for (i, row) in mixed.iter_mut().enumerate() {
-            let group = self.group_ids[i] as usize;
-            let gain = &feedback[group];
-            let excitation = if group == 0 { &input } else { &boosted };
+            let excitation: Row = if slewing {
+                line_in[i]
+            } else {
+                core::array::from_fn(|j| input[j] * self.line_in[i])
+            };
             for j in 0..TILE {
-                let next = row[j] * gain[j] + excitation[j];
+                let next = row[j] + excitation[j];
                 contaminated |= !next.is_finite();
                 row[j] = next.clamp(-8.0, 8.0);
             }
@@ -1072,7 +1378,8 @@ struct Feedback<'a> {
     counts: &'a [usize],
     members: &'a [u8],
     custom: Option<&'a [f32]>,
-    coupling: &'a Row,
+    cross: &'a Row,
+    keep: &'a Row,
 }
 
 impl Feedback<'_> {
@@ -1122,11 +1429,7 @@ impl Feedback<'_> {
                         dst[j] = line[j] - sum[j];
                     }
                 }
-                let mut keep = [0.0; TILE];
-                let mut cross = [0.0; TILE];
-                for j in 0..TILE {
-                    (cross[j], keep[j]) = libm::sincosf(self.coupling[j] * 0.65);
-                }
+                let (cross, keep) = (self.cross, self.keep);
                 for (counts, members) in self
                     .counts
                     .as_chunks::<2>()
