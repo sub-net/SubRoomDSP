@@ -562,6 +562,9 @@ pub fn decode_srd1(bytes: &[u8]) -> Result<RoomPreset, RoomError> {
 
         match tag {
             TAG_GFDN_LINES => {
+                if (hdr.flags & FLAG_HAS_GFDN) == 0 {
+                    return Err(RoomError::InvalidDelayConfig);
+                }
                 let n = hdr.delay_line_count as usize;
                 let g = hdr.group_count as usize;
                 let expected = n * 4 + n + 12 + g * 4 + 4;
@@ -760,7 +763,13 @@ pub fn decode_srd1(bytes: &[u8]) -> Result<RoomPreset, RoomError> {
     if (hdr.flags & FLAG_HAS_GFDN) != 0 && preset.gfdn.is_none() {
         return Err(RoomError::InvalidDelayConfig);
     }
+    if (hdr.flags & FLAG_HAS_GFDN) == 0 && preset.gfdn.is_some() {
+        return Err(RoomError::InvalidDelayConfig);
+    }
     if (hdr.flags & FLAG_HAS_ER) != 0 && preset.er_taps.len() != hdr.er_tap_count as usize {
+        return Err(RoomError::InvalidErTapCount);
+    }
+    if (hdr.flags & FLAG_HAS_ER) == 0 && (hdr.er_tap_count > 0 || !preset.er_taps.is_empty()) {
         return Err(RoomError::InvalidErTapCount);
     }
     if (hdr.flags & FLAG_HAS_HRTF_FIR) != 0 && preset.hrtf_sh_fir.is_none() {

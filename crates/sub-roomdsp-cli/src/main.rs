@@ -1,15 +1,86 @@
 //! Command-line tool for `SubRoomDSP` (`info`, `verify`, `render-ir`, `analyze`, `bake-magls`, `bench`).
 
 use std::env;
+use std::ffi::OsString;
 use std::fs;
-use std::time::Instant;
+use std::io::{Read, Write};
+use std::path::Path;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use sub_roomdsp_core::{
     apply_runtime_preset, bake_masked_magls_fir, compute_rt60_edc, decode_srd1, encode_srd1,
     parse_srd1_header, CoupledGfdn, EarlyReflectionTap, ErTapConfig, GfdnLineConfig, HoaDecoder,
     HoaOrder, HrtfMode, MatrixKind, ReverbSceneParams, RoomPreset, RuntimeGfdn,
-    DEFAULT_DELAYS_12_48K, MAX_HRTF_TAPS,
+    DEFAULT_DELAYS_12_48K, MAX_HRTF_TAPS, MAX_PAYLOAD_BYTES, SRD1_HEADER_LEN,
 };
+
+const MAX_WAV_INPUT_BYTES: usize = 256 * 1024 * 1024;
+
+fn need_value(args: &[String], i: usize) -> Result<&str, String> {
+    args.get(i + 1)
+        .map(String::as_str)
+        .ok_or_else(|| format!("missing value for {}", args[i]))
+}
+
+fn read_bounded(path: &str, limit: usize) -> Result<Vec<u8>, String> {
+    let mut bytes = Vec::new();
+    let max_read = (limit as u64).saturating_add(1);
+    fs::File::open(path)
+        .and_then(|f| f.take(max_read).read_to_end(&mut bytes))
+        .map_err(|e| format!("read {path}: {e}"))?;
+    if bytes.len() > limit {
+        return Err(format!("input too large (exceeds {limit} bytes)"));
+    }
+    Ok(bytes)
+}
+
+fn write_atomic_io(path: &str, bytes: &[u8]) -> std::io::Result<()> {
+    let dest = Path::new(path);
+    let parent = dest
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let name = dest
+        .file_name()
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid path"))?;
+    let pid = std::process::id();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let mut tmp_path = None;
+    let mut file = None;
+    for attempt in 0..16u32 {
+        let mut tmp_name = OsString::from(".");
+        tmp_name.push(name);
+        tmp_name.push(format!(".{pid}.{nanos}.{attempt}.tmp"));
+        let candidate = parent.join(tmp_name);
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(f) => {
+                tmp_path = Some(candidate);
+                file = Some(f);
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    let tmp = tmp_path.ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::AlreadyExists, "unique temp file failed")
+    })?;
+    let mut f = file.ok_or_else(|| std::io::Error::other("temp file missing"))?;
+    let io_res = f.write_all(bytes).and_then(|()| f.sync_all());
+    drop(f);
+    if let Err(e) = io_res.and_then(|()| fs::rename(&tmp, dest)) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
+}
 
 fn usage() -> ! {
     eprintln!(
@@ -70,17 +141,24 @@ fn magls_preset(order: HoaOrder, taps: usize, mode: HrtfMode) -> RoomPreset {
 
 fn write_stereo_wav_f32(path: &str, sr: u32, left: &[f32], right: &[f32]) -> std::io::Result<()> {
     let frames = left.len().min(right.len());
-    let data_bytes = (frames * 2 * 4) as u32;
-    let mut buf = Vec::with_capacity(44 + data_bytes as usize);
+    let data_bytes_usize = frames.checked_mul(8).ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "WAV size overflow")
+    })?;
+    let data_bytes = u32::try_from(data_bytes_usize)
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "WAV exceeds 4 GiB"))?;
+    let riff_bytes = 36u32.checked_add(data_bytes).ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "WAV exceeds 4 GiB")
+    })?;
+    let mut buf = Vec::with_capacity(44 + data_bytes_usize);
     buf.extend_from_slice(b"RIFF");
-    buf.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+    buf.extend_from_slice(&riff_bytes.to_le_bytes());
     buf.extend_from_slice(b"WAVE");
     buf.extend_from_slice(b"fmt ");
     buf.extend_from_slice(&16u32.to_le_bytes());
     buf.extend_from_slice(&3u16.to_le_bytes()); // IEEE float
     buf.extend_from_slice(&2u16.to_le_bytes());
     buf.extend_from_slice(&sr.to_le_bytes());
-    buf.extend_from_slice(&(sr * 8).to_le_bytes());
+    buf.extend_from_slice(&(sr.saturating_mul(8)).to_le_bytes());
     buf.extend_from_slice(&8u16.to_le_bytes());
     buf.extend_from_slice(&32u16.to_le_bytes());
     buf.extend_from_slice(b"data");
@@ -89,11 +167,11 @@ fn write_stereo_wav_f32(path: &str, sr: u32, left: &[f32], right: &[f32]) -> std
         buf.extend_from_slice(&left[i].to_le_bytes());
         buf.extend_from_slice(&right[i].to_le_bytes());
     }
-    fs::write(path, buf)
+    write_atomic_io(path, &buf)
 }
 
 fn read_wav_mono_f32(path: &str) -> Result<(u32, Vec<f32>), String> {
-    let bytes = fs::read(path).map_err(|e| e.to_string())?;
+    let bytes = read_bounded(path, MAX_WAV_INPUT_BYTES)?;
     if bytes.len() < 44 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
         return Err("invalid WAV header".into());
     }
@@ -103,7 +181,10 @@ fn read_wav_mono_f32(path: &str) -> Result<(u32, Vec<f32>), String> {
     let bits = u16::from_le_bytes([bytes[34], bytes[35]]);
     let mut off = 12usize;
     let mut data = &[][..];
-    while off + 8 <= bytes.len() {
+    while let Some(hdr_end) = off.checked_add(8) {
+        if hdr_end > bytes.len() {
+            break;
+        }
         let id = &bytes[off..off + 4];
         let sz = u32::from_le_bytes([
             bytes[off + 4],
@@ -111,15 +192,17 @@ fn read_wav_mono_f32(path: &str) -> Result<(u32, Vec<f32>), String> {
             bytes[off + 6],
             bytes[off + 7],
         ]) as usize;
-        off += 8;
-        if off + sz > bytes.len() {
+        off = hdr_end;
+        let chunk_end = off.checked_add(sz).ok_or("truncated WAV chunk")?;
+        if chunk_end > bytes.len() {
             return Err("truncated WAV chunk".into());
         }
         if id == b"data" {
-            data = &bytes[off..off + sz];
+            data = &bytes[off..chunk_end];
             break;
         }
-        off += sz + (sz & 1);
+        let padded = sz.checked_add(sz & 1).ok_or("WAV chunk overflow")?;
+        off = off.checked_add(padded).ok_or("WAV offset overflow")?;
     }
     if ch == 0 || data.is_empty() {
         return Err("empty WAV data chunk".into());
@@ -369,12 +452,15 @@ fn render_ir(args: &[String]) -> Result<(), String> {
         ..ReverbSceneParams::default()
     };
     if let Some(pp) = preset_path {
-        let bytes = fs::read(pp).map_err(|e| e.to_string())?;
+        let bytes = read_bounded(&pp, SRD1_HEADER_LEN + MAX_PAYLOAD_BYTES)?;
         let preset = decode_srd1(&bytes).map_err(|e| e.to_string())?;
         sr = preset.ref_sample_rate as f32;
         apply_runtime_preset(&mut gfdn, &mut dec, &preset, sr).map_err(|e| e.to_string())?;
     } else {
         gfdn.set_params(&scene);
+    }
+    if !seconds.is_finite() {
+        return Err(String::from("--seconds must be finite"));
     }
     gfdn.snap_gains();
     let frames = (sr * seconds.clamp(0.1, 10.0)) as usize;
@@ -405,8 +491,9 @@ fn main() {
             if args.len() != 3 {
                 usage();
             }
-            let bytes = fs::read(&args[2]).expect("read preset");
-            let hdr = parse_srd1_header(&bytes).expect("parse header");
+            let bytes = read_bounded(&args[2], SRD1_HEADER_LEN + MAX_PAYLOAD_BYTES)
+                .unwrap_or_else(|e| fail(e));
+            let hdr = parse_srd1_header(&bytes).unwrap_or_else(|e| fail(e));
             println!(
                 "{{\"version\":{},\"order\":{},\"sample_rate\":{},\"lines\":{},\"groups\":{},\"er_taps\":{},\"speakers\":{},\"hrtf_taps\":{},\"payload_bytes\":{}}}",
                 hdr.version,
@@ -424,7 +511,8 @@ fn main() {
             if args.len() != 3 {
                 usage();
             }
-            let bytes = fs::read(&args[2]).unwrap_or_else(|e| fail(e));
+            let bytes = read_bounded(&args[2], SRD1_HEADER_LEN + MAX_PAYLOAD_BYTES)
+                .unwrap_or_else(|e| fail(e));
             let preset = decode_srd1(&bytes).unwrap_or_else(|e| fail(e));
             println!(
                 "ok: SRD1 order={} sr={} lines={} er_taps={} hrtf_taps={}",
@@ -443,15 +531,19 @@ fn main() {
             while i < args.len() {
                 match args[i].as_str() {
                     "--order" => {
-                        order = args[i + 1].parse().expect("order");
+                        order = need_value(&args, i)
+                            .and_then(|s| s.parse().map_err(|_| String::from("invalid --order")))
+                            .unwrap_or_else(|e| fail(e));
                         i += 2;
                     }
                     "--taps" => {
-                        taps = args[i + 1].parse().expect("taps");
+                        taps = need_value(&args, i)
+                            .and_then(|s| s.parse().map_err(|_| String::from("invalid --taps")))
+                            .unwrap_or_else(|e| fail(e));
                         i += 2;
                     }
                     "--output" => {
-                        out = args[i + 1].clone();
+                        out = need_value(&args, i).unwrap_or_else(|e| fail(e)).to_string();
                         i += 2;
                     }
                     _ => usage(),
@@ -464,10 +556,10 @@ fn main() {
                 eprintln!("error: --taps must be a power of two in 16..={MAX_HRTF_TAPS}");
                 std::process::exit(2);
             }
-            let ord = HoaOrder::from_u8(order).expect("valid order");
+            let ord = HoaOrder::from_u8(order).unwrap_or_else(|e| fail(e));
             let preset = magls_preset(ord, taps, HrtfMode::MaskedMagLs);
-            let encoded = encode_srd1(&preset).expect("encode SRD1");
-            fs::write(&out, encoded).expect("write SRD1");
+            let encoded = encode_srd1(&preset).unwrap_or_else(|e| fail(e));
+            write_atomic_io(&out, &encoded).unwrap_or_else(|e| fail(e));
             println!("wrote {out}");
         }
         "bake-arir" => {
@@ -479,11 +571,15 @@ fn main() {
             while i < args.len() {
                 match args[i].as_str() {
                     "--order" => {
-                        order = args[i + 1].parse().expect("order");
+                        order = need_value(&args, i)
+                            .and_then(|s| s.parse().map_err(|_| String::from("invalid --order")))
+                            .unwrap_or_else(|e| fail(e));
                         i += 2;
                     }
                     "--frames" => {
-                        frames = args[i + 1].parse().expect("frames");
+                        frames = need_value(&args, i)
+                            .and_then(|s| s.parse().map_err(|_| String::from("invalid --frames")))
+                            .unwrap_or_else(|e| fail(e));
                         i += 2;
                     }
                     "--gpu" => {
@@ -491,7 +587,7 @@ fn main() {
                         i += 1;
                     }
                     "--output" => {
-                        out = args[i + 1].clone();
+                        out = need_value(&args, i).unwrap_or_else(|e| fail(e)).to_string();
                         i += 2;
                     }
                     _ => usage(),
@@ -500,7 +596,7 @@ fn main() {
             if out.is_empty() {
                 usage();
             }
-            let ord = HoaOrder::from_u8(order).expect("valid order");
+            let ord = HoaOrder::from_u8(order).unwrap_or_else(|e| fail(e));
             let sources = [
                 sub_roomdsp_core::ImageSourceTap {
                     dist_m: 3.43,
@@ -516,12 +612,13 @@ fn main() {
             let data: Vec<f32> = if use_gpu {
                 #[cfg(feature = "gpu")]
                 {
-                    let ctx = sub_roomdsp_wgpu::GpuContext::new_blocking().expect("init wgpu");
+                    let ctx =
+                        sub_roomdsp_wgpu::GpuContext::new_blocking().unwrap_or_else(|e| fail(e));
                     let mut ws = sub_roomdsp_wgpu::GpuWorkspace::new();
                     sub_roomdsp_wgpu::bake_arir_gpu(
                         &ctx, &mut ws, ord, 48_000.0, 343.0, &sources, frames,
                     )
-                    .expect("bake ARIR on GPU")
+                    .unwrap_or_else(|e| fail(e))
                 }
                 #[cfg(not(feature = "gpu"))]
                 {
@@ -529,16 +626,20 @@ fn main() {
                     std::process::exit(2);
                 }
             } else {
-                let mut buf = vec![0.0f32; ord.channels() * frames];
+                let len = ord
+                    .channels()
+                    .checked_mul(frames)
+                    .unwrap_or_else(|| fail("ARIR buffer size overflow"));
+                let mut buf = vec![0.0f32; len];
                 sub_roomdsp_core::bake_arir_sh(ord, 48_000.0, 343.0, &sources, frames, &mut buf)
-                    .expect("bake ARIR on CPU");
+                    .unwrap_or_else(|e| fail(e));
                 buf
             };
             let mut raw = Vec::with_capacity(data.len() * 4);
             for v in data {
                 raw.extend_from_slice(&v.to_le_bytes());
             }
-            fs::write(&out, raw).expect("write ARIR");
+            write_atomic_io(&out, &raw).unwrap_or_else(|e| fail(e));
             println!("wrote {out}");
         }
         "render-ir" => {

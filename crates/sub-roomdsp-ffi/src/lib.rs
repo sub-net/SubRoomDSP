@@ -155,7 +155,7 @@ pub extern "C" fn sub_roomdsp_create(sample_rate_hz: f32, hoa_order: u8) -> *mut
 /// `handle` must be null or a unique live pointer returned by `sub_roomdsp_create`.
 #[no_mangle]
 pub unsafe extern "C" fn sub_roomdsp_destroy(handle: *mut SubRoomDspHandle) {
-    if !handle.is_null() {
+    if !handle.is_null() && handle.is_aligned() {
         let _ = catch_unwind(AssertUnwindSafe(|| {
             drop(Box::from_raw(handle));
         }));
@@ -176,20 +176,30 @@ pub unsafe extern "C" fn sub_roomdsp_load_srd1(
     if handle.is_null() || data.is_null() {
         return SUB_ROOMDSP_ERR_NULL;
     }
-    let h = &mut *handle;
-    if !u8_slice_len_ok(len) {
-        return h.set_err(SUB_ROOMDSP_ERR_INVALID, c"preset length exceeds isize::MAX");
+    if !handle.is_aligned() {
+        return SUB_ROOMDSP_ERR_INVALID;
     }
-    match catch_unwind(AssertUnwindSafe(|| {
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        let h = &mut *handle;
+        if !u8_slice_len_ok(len) {
+            return Err((SUB_ROOMDSP_ERR_INVALID, c"preset length exceeds isize::MAX"));
+        }
         let bytes = slice::from_raw_parts(data, len);
-        let preset = decode_srd1(bytes)?;
-        apply_runtime_preset(&mut h.gfdn, &mut h.decoder, &preset, h.sample_rate_hz)?;
+        let preset = decode_srd1(bytes).map_err(|e| (map_err(e), err_cstr(e)))?;
+        apply_runtime_preset(&mut h.gfdn, &mut h.decoder, &preset, h.sample_rate_hz)
+            .map_err(|e| (map_err(e), err_cstr(e)))?;
         h.order = preset.hoa_order;
-        Ok::<(), RoomError>(())
-    })) {
-        Ok(Ok(())) => h.clear_err(),
-        Ok(Err(e)) => h.set_err(map_err(e), err_cstr(e)),
-        Err(_) => h.set_err(SUB_ROOMDSP_ERR_PANIC, c"panic in sub_roomdsp_load_srd1"),
+        Ok::<(), (c_int, &'static CStr)>(())
+    }));
+    match res {
+        Ok(Ok(())) => catch_unwind(AssertUnwindSafe(|| (*handle).clear_err()))
+            .unwrap_or(SUB_ROOMDSP_ERR_PANIC),
+        Ok(Err((code, msg))) => catch_unwind(AssertUnwindSafe(|| (*handle).set_err(code, msg)))
+            .unwrap_or(SUB_ROOMDSP_ERR_PANIC),
+        Err(_) => catch_unwind(AssertUnwindSafe(|| {
+            (*handle).set_err(SUB_ROOMDSP_ERR_PANIC, c"panic in sub_roomdsp_load_srd1")
+        }))
+        .unwrap_or(SUB_ROOMDSP_ERR_PANIC),
     }
 }
 
@@ -205,8 +215,11 @@ pub unsafe extern "C" fn sub_roomdsp_set_params(
     if handle.is_null() || params.is_null() {
         return SUB_ROOMDSP_ERR_NULL;
     }
-    let h = &mut *handle;
+    if !handle.is_aligned() || !params.is_aligned() {
+        return SUB_ROOMDSP_ERR_INVALID;
+    }
     match catch_unwind(AssertUnwindSafe(|| {
+        let h = &mut *handle;
         let p = *params;
         let scene = ReverbSceneParams {
             sky_openness: p.sky_openness,
@@ -221,8 +234,12 @@ pub unsafe extern "C" fn sub_roomdsp_set_params(
         };
         h.gfdn.set_params(&scene);
     })) {
-        Ok(()) => h.clear_err(),
-        Err(_) => h.set_err(SUB_ROOMDSP_ERR_PANIC, c"panic in sub_roomdsp_set_params"),
+        Ok(()) => catch_unwind(AssertUnwindSafe(|| (*handle).clear_err()))
+            .unwrap_or(SUB_ROOMDSP_ERR_PANIC),
+        Err(_) => catch_unwind(AssertUnwindSafe(|| {
+            (*handle).set_err(SUB_ROOMDSP_ERR_PANIC, c"panic in sub_roomdsp_set_params")
+        }))
+        .unwrap_or(SUB_ROOMDSP_ERR_PANIC),
     }
 }
 
@@ -242,23 +259,26 @@ pub unsafe extern "C" fn sub_roomdsp_process_block(
     if handle.is_null() || send_mono.is_null() || out_left.is_null() || out_right.is_null() {
         return SUB_ROOMDSP_ERR_NULL;
     }
-    let h = &mut *handle;
-    if !aligned_f32(send_mono) || !aligned_f32_mut(out_left) || !aligned_f32_mut(out_right) {
-        return h.set_err(SUB_ROOMDSP_ERR_INVALID, c"unaligned f32 buffer");
+    if !handle.is_aligned() {
+        return SUB_ROOMDSP_ERR_INVALID;
     }
-    if !f32_slice_len_ok(frames) {
-        return h.set_err(
-            SUB_ROOMDSP_ERR_INVALID,
-            c"audio buffer length exceeds isize::MAX",
-        );
-    }
-    if ranges_overlap(send_mono, out_left, frames)
-        || ranges_overlap(send_mono, out_right, frames)
-        || ranges_overlap(out_left, out_right, frames)
-    {
-        return h.set_err(SUB_ROOMDSP_ERR_INVALID, c"overlapping audio buffers");
-    }
-    match catch_unwind(AssertUnwindSafe(|| {
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        let h = &mut *handle;
+        if !aligned_f32(send_mono) || !aligned_f32_mut(out_left) || !aligned_f32_mut(out_right) {
+            return Err((SUB_ROOMDSP_ERR_INVALID, c"unaligned f32 buffer"));
+        }
+        if !f32_slice_len_ok(frames) {
+            return Err((
+                SUB_ROOMDSP_ERR_INVALID,
+                c"audio buffer length exceeds isize::MAX",
+            ));
+        }
+        if ranges_overlap(send_mono, out_left, frames)
+            || ranges_overlap(send_mono, out_right, frames)
+            || ranges_overlap(out_left, out_right, frames)
+        {
+            return Err((SUB_ROOMDSP_ERR_INVALID, c"overlapping audio buffers"));
+        }
         let input = slice::from_raw_parts(send_mono, frames);
         let left = slice::from_raw_parts_mut(out_left.cast::<MaybeUninit<f32>>(), frames);
         let right = slice::from_raw_parts_mut(out_right.cast::<MaybeUninit<f32>>(), frames);
@@ -267,9 +287,16 @@ pub unsafe extern "C" fn sub_roomdsp_process_block(
                 left[i].write(dl);
                 right[i].write(dr);
             });
-    })) {
-        Ok(()) => SUB_ROOMDSP_OK,
-        Err(_) => h.set_err(SUB_ROOMDSP_ERR_PANIC, c"panic in sub_roomdsp_process_block"),
+        Ok::<(), (c_int, &'static CStr)>(())
+    }));
+    match res {
+        Ok(Ok(())) => SUB_ROOMDSP_OK,
+        Ok(Err((code, msg))) => catch_unwind(AssertUnwindSafe(|| (*handle).set_err(code, msg)))
+            .unwrap_or(SUB_ROOMDSP_ERR_PANIC),
+        Err(_) => catch_unwind(AssertUnwindSafe(|| {
+            (*handle).set_err(SUB_ROOMDSP_ERR_PANIC, c"panic in sub_roomdsp_process_block")
+        }))
+        .unwrap_or(SUB_ROOMDSP_ERR_PANIC),
     }
 }
 
@@ -289,35 +316,45 @@ pub unsafe extern "C" fn sub_roomdsp_decode_hoa_binaural(
     if handle.is_null() || hoa_frame.is_null() || out_left.is_null() || out_right.is_null() {
         return SUB_ROOMDSP_ERR_NULL;
     }
-    let h = &mut *handle;
-    if hoa_channels < h.order.channels() || hoa_channels > 16 {
-        return h.set_err(SUB_ROOMDSP_ERR_INVALID, c"invalid hoa_channels");
+    if !handle.is_aligned() {
+        return SUB_ROOMDSP_ERR_INVALID;
     }
-    if !aligned_f32(hoa_frame) || !aligned_f32_mut(out_left) || !aligned_f32_mut(out_right) {
-        return h.set_err(SUB_ROOMDSP_ERR_INVALID, c"unaligned f32 buffer");
-    }
-    if !f32_slice_len_ok(hoa_channels) {
-        return h.set_err(
-            SUB_ROOMDSP_ERR_INVALID,
-            c"audio buffer length exceeds isize::MAX",
-        );
-    }
-    if ranges_overlap(out_left, out_right, 1) {
-        return h.set_err(SUB_ROOMDSP_ERR_INVALID, c"overlapping audio buffers");
-    }
-    match catch_unwind(AssertUnwindSafe(|| {
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        let h = &mut *handle;
+        if hoa_channels < h.order.channels() || hoa_channels > 16 {
+            return Err((SUB_ROOMDSP_ERR_INVALID, c"invalid hoa_channels"));
+        }
+        if !aligned_f32(hoa_frame) || !aligned_f32_mut(out_left) || !aligned_f32_mut(out_right) {
+            return Err((SUB_ROOMDSP_ERR_INVALID, c"unaligned f32 buffer"));
+        }
+        if !f32_slice_len_ok(hoa_channels) {
+            return Err((
+                SUB_ROOMDSP_ERR_INVALID,
+                c"audio buffer length exceeds isize::MAX",
+            ));
+        }
+        if ranges_overlap(out_left, out_right, 1) {
+            return Err((SUB_ROOMDSP_ERR_INVALID, c"overlapping audio buffers"));
+        }
         let src = slice::from_raw_parts(hoa_frame, hoa_channels);
         let mut frame = [0.0f32; 16];
         frame[..hoa_channels].copy_from_slice(src);
         let (dl, dr) = h.decoder.decode_binaural(&frame);
         out_left.write(dl);
         out_right.write(dr);
-    })) {
-        Ok(()) => SUB_ROOMDSP_OK,
-        Err(_) => h.set_err(
-            SUB_ROOMDSP_ERR_PANIC,
-            c"panic in sub_roomdsp_decode_hoa_binaural",
-        ),
+        Ok::<(), (c_int, &'static CStr)>(())
+    }));
+    match res {
+        Ok(Ok(())) => SUB_ROOMDSP_OK,
+        Ok(Err((code, msg))) => catch_unwind(AssertUnwindSafe(|| (*handle).set_err(code, msg)))
+            .unwrap_or(SUB_ROOMDSP_ERR_PANIC),
+        Err(_) => catch_unwind(AssertUnwindSafe(|| {
+            (*handle).set_err(
+                SUB_ROOMDSP_ERR_PANIC,
+                c"panic in sub_roomdsp_decode_hoa_binaural",
+            )
+        }))
+        .unwrap_or(SUB_ROOMDSP_ERR_PANIC),
     }
 }
 
@@ -337,22 +374,25 @@ pub unsafe extern "C" fn sub_roomdsp_decode_hoa_vbap(
     if handle.is_null() || hoa_frame.is_null() || out_speakers.is_null() {
         return SUB_ROOMDSP_ERR_NULL;
     }
-    let h = &*handle;
-    if hoa_channels < h.order.channels()
-        || hoa_channels > 16
-        || speaker_count == 0
-        || speaker_count > MAX_SPEAKERS
-        || speaker_count < h.decoder.speaker_count()
-    {
-        return SUB_ROOMDSP_ERR_INVALID;
-    }
-    if !aligned_f32(hoa_frame) || !aligned_f32_mut(out_speakers) {
-        return SUB_ROOMDSP_ERR_INVALID;
-    }
-    if !f32_slice_len_ok(hoa_channels) || !f32_slice_len_ok(speaker_count) {
+    if !handle.is_aligned() {
         return SUB_ROOMDSP_ERR_INVALID;
     }
     match catch_unwind(AssertUnwindSafe(|| {
+        let h = &*handle;
+        if hoa_channels < h.order.channels()
+            || hoa_channels > 16
+            || speaker_count == 0
+            || speaker_count > MAX_SPEAKERS
+            || speaker_count < h.decoder.speaker_count()
+        {
+            return SUB_ROOMDSP_ERR_INVALID;
+        }
+        if !aligned_f32(hoa_frame) || !aligned_f32_mut(out_speakers) {
+            return SUB_ROOMDSP_ERR_INVALID;
+        }
+        if !f32_slice_len_ok(hoa_channels) || !f32_slice_len_ok(speaker_count) {
+            return SUB_ROOMDSP_ERR_INVALID;
+        }
         let src = slice::from_raw_parts(hoa_frame, hoa_channels);
         let mut frame = [0.0f32; 16];
         frame[..hoa_channels].copy_from_slice(src);
@@ -363,8 +403,9 @@ pub unsafe extern "C" fn sub_roomdsp_decode_hoa_vbap(
         for (i, slot) in dst.iter_mut().enumerate() {
             slot.write(if i < n { spk[i] } else { 0.0 });
         }
+        SUB_ROOMDSP_OK
     })) {
-        Ok(()) => SUB_ROOMDSP_OK,
+        Ok(rc) => rc,
         Err(_) => SUB_ROOMDSP_ERR_PANIC,
     }
 }
@@ -378,7 +419,10 @@ pub unsafe extern "C" fn sub_roomdsp_error_code(handle: *const SubRoomDspHandle)
     if handle.is_null() {
         return SUB_ROOMDSP_ERR_NULL;
     }
-    (*handle).last_code
+    if !handle.is_aligned() {
+        return SUB_ROOMDSP_ERR_INVALID;
+    }
+    catch_unwind(AssertUnwindSafe(|| (*handle).last_code)).unwrap_or(SUB_ROOMDSP_ERR_PANIC)
 }
 
 /// Return a NUL-terminated description of the last error on `handle`.
@@ -390,7 +434,11 @@ pub unsafe extern "C" fn sub_roomdsp_error(handle: *const SubRoomDspHandle) -> *
     if handle.is_null() {
         return c"null handle".as_ptr();
     }
-    (*handle).last_error.as_ptr()
+    if !handle.is_aligned() {
+        return c"unaligned handle".as_ptr();
+    }
+    catch_unwind(AssertUnwindSafe(|| (*handle).last_error.as_ptr()))
+        .unwrap_or_else(|_| c"panic in sub_roomdsp_error".as_ptr())
 }
 
 #[cfg(test)]

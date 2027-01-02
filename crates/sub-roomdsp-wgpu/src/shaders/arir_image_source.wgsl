@@ -69,7 +69,11 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     for (var k: u32 = bucket_start; k < bucket_end; k = k + 1u) {
         let src = sources[bucket_src[k]];
         let delay_f = (src.dist_m / params.speed_of_sound_mps) * params.sample_rate_hz;
-        let idx = u32(floor(max(delay_f, 0.0)));
+        let max_delay = min(f32(params.frame_count), 4294967040.0);
+        if (!(delay_f >= 0.0) || !(delay_f < max_delay)) {
+            continue;
+        }
+        let idx = u32(floor(delay_f));
         let frac = delay_f - f32(idx);
         var w: f32 = 0.0;
         if (idx == frame) {

@@ -223,14 +223,26 @@ pub fn bake_arir_gpu(
     }
     let ch = order.channels();
     let out_elems = ch.checked_mul(frame_count).ok_or(WgpuError::InvalidInput)?;
+    let out_elems_u32 = u32::try_from(out_elems).map_err(|_| WgpuError::InvalidInput)?;
     if frame_count > u32::MAX as usize || sources.len() > u32::MAX as usize {
         return Err(WgpuError::InvalidInput);
     }
-    let out_bytes = (out_elems * core::mem::size_of::<f32>()) as u64;
+    let out_bytes = u64::from(out_elems_u32)
+        .checked_mul(core::mem::size_of::<f32>() as u64)
+        .ok_or(WgpuError::InvalidInput)?;
+    let workgroups = out_elems_u32.div_ceil(64);
+    let src_bytes = (sources.len() as u64)
+        .checked_mul(core::mem::size_of::<ImageSourceGpu>() as u64)
+        .ok_or(WgpuError::InvalidInput)?;
+    let off_bytes_est = (frame_count as u64)
+        .checked_add(1)
+        .and_then(|n| n.checked_mul(core::mem::size_of::<u32>() as u64))
+        .ok_or(WgpuError::InvalidInput)?;
     let limits = ctx.device.limits();
-    if out_bytes > u64::from(limits.max_storage_buffer_binding_size)
-        || out_bytes > limits.max_buffer_size
-        || (out_elems as u32).div_ceil(64) > limits.max_compute_workgroups_per_dimension
+    if !buffer_fits(&limits, out_bytes)
+        || !buffer_fits(&limits, src_bytes)
+        || !buffer_fits(&limits, off_bytes_est)
+        || workgroups > limits.max_compute_workgroups_per_dimension
     {
         return Err(WgpuError::InvalidInput);
     }
@@ -267,10 +279,6 @@ pub fn bake_arir_gpu(
             contents: bytemuck::bytes_of(&params),
             usage: wgpu::BufferUsages::UNIFORM,
         });
-    let src_bytes = (gpu_sources.len() * core::mem::size_of::<ImageSourceGpu>()) as u64;
-    if !buffer_fits(&limits, src_bytes) {
-        return Err(WgpuError::InvalidInput);
-    }
     let src_buf = ctx
         .device
         .create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -361,7 +369,7 @@ pub fn bake_arir_gpu(
         });
         pass.set_pipeline(&ctx.arir_pipeline);
         pass.set_bind_group(0, &bg, &[]);
-        pass.dispatch_workgroups((out_elems as u32).div_ceil(64), 1, 1);
+        pass.dispatch_workgroups(workgroups, 1, 1);
     }
     enc.copy_buffer_to_buffer(out_buf, 0, read_buf, 0, out_bytes);
     ctx.queue.submit(Some(enc.finish()));
